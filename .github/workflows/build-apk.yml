@@ -1,0 +1,56 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+
+    - name: Install Rust target aarch64-linux-android
+      run: rustup target add aarch64-linux-android
+
+    - name: Build Rust core with dynamic NDK detection
+      run: |
+        ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+        NDK_DIR=$(ls -d $ANDROID_ROOT/ndk/* | sort -V | tail -n 1)
+        HOST_TAG="linux-x86_64"
+        CLANG_BIN=$(ls $NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android*-clang | head -n 1)
+        
+        echo "Using NDK dir: $NDK_DIR"
+        echo "Using Clang: $CLANG_BIN"
+        
+        mkdir -p .cargo
+        cat << EOF > .cargo/config.toml
+        [target.aarch64-linux-android]
+        linker = "$CLANG_BIN"
+        EOF
+
+        cd rust-core
+        cargo build --release --target aarch64-linux-android
+
+    - name: Prepare jniLibs and build APK
+      run: |
+        mkdir -p android-app/app/src/main/jniLibs/arm64-v8a
+        cp rust-core/target/aarch64-linux-android/release/librust_core.so android-app/app/src/main/jniLibs/arm64-v8a/
+        cd android-app
+        ./gradlew assembleDebug
+
+    - name: Upload APK artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: app-debug
+        path: android-app/app/build/outputs/apk/debug/app-debug.apk

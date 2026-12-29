@@ -1,19 +1,35 @@
 package com.example.rusthello
 
+import android.content.pm.ActivityInfo
 import android.os.Bundle
-import android.text.InputType
-import android.view.Gravity
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.view.WindowManager
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : AppCompatActivity() {
 
+    // Existing starter JNI functions (kept intact).
     external fun helloFromRust(): String
     external fun greetFromRust(name: String): String
     external fun addFromRust(a: Int, b: Int): Int
+
+    // Racing simulation JNI API (implemented in rust-core/src/lib.rs).
+    external fun nativeStep(dt: Float)
+    external fun nativeSetInputs(throttle: Float, brake: Float, steer: Float)
+    external fun nativeCycleErsMode()
+    external fun nativeToggleDrs()
+    external fun nativeSelectCompound(compound: Int)
+    external fun nativeStartSession(mode: Int)
+    external fun nativeResetCar()
+    external fun nativeSnapshot(): FloatArray
+    external fun nativeTrackGeometry(): FloatArray
+    external fun nativeShiftUp()
+    external fun nativeShiftDown()
+    external fun nativeSetManualGearbox(manual: Boolean)
+
+    private lateinit var gameView: GameView
 
     companion object {
         init {
@@ -23,65 +39,39 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        hideSystemBars()
+        gameView = GameView(this)
+        setContentView(gameView)
+    }
 
-        val density = resources.displayMetrics.density
-        fun dp(value: Int) = (value * density).toInt()
+    private fun hideSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
 
-        val title = TextView(this).apply {
-            text = helloFromRust()
-            textSize = 24f
-            gravity = Gravity.CENTER
-        }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
 
-        val nameInput = EditText(this).apply {
-            hint = "Enter your name"
-            inputType = InputType.TYPE_CLASS_TEXT
-            gravity = Gravity.CENTER
-        }
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+        if (::gameView.isInitialized) gameView.onHostResume()
+    }
 
-        val greetButton = Button(this).apply {
-            text = "Greet from Rust"
-        }
+    override fun onPause() {
+        if (::gameView.isInitialized) gameView.onHostPause()
+        super.onPause()
+    }
 
-        val greetingResult = TextView(this).apply {
-            textSize = 18f
-            gravity = Gravity.CENTER
-            text = ""
-        }
-
-        val mathResult = TextView(this).apply {
-            textSize = 14f
-            gravity = Gravity.CENTER
-            text = "2 + 3 = ${addFromRust(2, 3)} (computed in Rust)"
-        }
-
-        greetButton.setOnClickListener {
-            greetingResult.text = greetFromRust(nameInput.text.toString())
-        }
-
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(24), dp(24), dp(24))
-            addView(title)
-            addView(nameInput, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(24) })
-            addView(greetButton, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) })
-            addView(greetingResult, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) })
-            addView(mathResult, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) })
-        }
-
-        setContentView(layout)
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (::gameView.isInitialized && gameView.handleBack()) return
+        super.onBackPressed()
     }
 }

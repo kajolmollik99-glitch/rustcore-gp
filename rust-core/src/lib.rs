@@ -1,17 +1,30 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Mutex, OnceLock};
+
+pub mod game;
+pub mod math;
+pub mod track;
+pub mod vehicle;
+
+use game::{Game, SNAPSHOT_LEN};
 
 // Indices into the JNIEnv function table (JNINativeInterface).
 const NEW_STRING_UTF: usize = 167;
 const GET_STRING_UTF_CHARS: usize = 169;
 const RELEASE_STRING_UTF_CHARS: usize = 170;
+const NEW_FLOAT_ARRAY: usize = 181;
+const SET_FLOAT_ARRAY_REGION: usize = 213;
 
 type NewStringUtfFn = unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void;
 type GetStringUtfCharsFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u8) -> *const c_char;
 type ReleaseStringUtfCharsFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_char);
+type NewFloatArrayFn = unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void;
+type SetFloatArrayRegionFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, *const f32);
 
 /// Pure Rust greeting logic (unit-testable without Android/JNI).
 pub fn greeting_for(name: &str) -> String {
@@ -58,6 +71,44 @@ unsafe fn get_string_utf(env: *mut *const *const c_void, jstring: *mut c_void) -
     Some(value)
 }
 
+unsafe fn new_float_array(env: *mut *const *const c_void, len: usize) -> *mut c_void {
+    let table = *env;
+    let new_array: NewFloatArrayFn = std::mem::transmute(*table.add(NEW_FLOAT_ARRAY));
+    new_array(env as *mut c_void, len as i32)
+}
+
+unsafe fn set_float_array_region(
+    env: *mut *const *const c_void,
+    array: *mut c_void,
+    start: usize,
+    data: &[f32],
+) -> bool {
+    if array.is_null() {
+        return false;
+    }
+    let table = *env;
+    let set_region: SetFloatArrayRegionFn =
+        std::mem::transmute(*table.add(SET_FLOAT_ARRAY_REGION));
+    set_region(
+        env as *mut c_void,
+        array,
+        start as i32,
+        data.len() as i32,
+        data.as_ptr(),
+    );
+    true
+}
+
+static GAME: OnceLock<Mutex<Game>> = OnceLock::new();
+
+fn game() -> &'static Mutex<Game> {
+    GAME.get_or_init(|| Mutex::new(Game::new()))
+}
+
+// ----------------------------------------------------------------------
+// Existing starter JNI functions (kept intact)
+// ----------------------------------------------------------------------
+
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_helloFromRust(
     env: *mut *const *const c_void,
@@ -91,6 +142,181 @@ pub extern "C" fn Java_com_example_rusthello_MainActivity_addFromRust(
     b: i32,
 ) -> i32 {
     catch_unwind(|| add_numbers(a, b)).unwrap_or(0)
+}
+
+// ----------------------------------------------------------------------
+// Racing JNI API: thin, panic-safe wrappers over the pure Rust Game.
+// ----------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeStep(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    dt_seconds: f32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.step_frame(dt_seconds);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSetInputs(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    throttle: f32,
+    brake: f32,
+    steer: f32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.set_inputs(throttle, brake, steer);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeCycleErsMode(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.cycle_ers_mode();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeToggleDrs(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.toggle_drs();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSelectCompound(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    compound: i32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.select_compound(compound);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeStartSession(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    mode: i32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.start_session(mode);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeResetCar(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.reset_car();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeShiftUp(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.shift_up();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeShiftDown(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.shift_down();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSetManualGearbox(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    manual: u8,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.set_auto_gearbox(manual == 0);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSnapshot(
+    env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) -> *mut c_void {
+    let snapshot = catch_unwind(AssertUnwindSafe(|| {
+        let mut arr = [0.0f32; SNAPSHOT_LEN];
+        if let Ok(g) = game().lock() {
+            g.fill_snapshot(&mut arr);
+        }
+        arr
+    }))
+    .unwrap_or([0.0f32; SNAPSHOT_LEN]);
+
+    let array = new_float_array(env, SNAPSHOT_LEN);
+    if array.is_null() {
+        return std::ptr::null_mut();
+    }
+    set_float_array_region(env, array, 0, &snapshot);
+    array
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeTrackGeometry(
+    env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) -> *mut c_void {
+    let geometry = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(g) = game().lock() {
+            g.track.geometry_flat()
+        } else {
+            Vec::new()
+        }
+    }))
+    .unwrap_or_default();
+
+    let array = new_float_array(env, geometry.len());
+    if array.is_null() {
+        return std::ptr::null_mut();
+    }
+    set_float_array_region(env, array, 0, &geometry);
+    array
 }
 
 #[cfg(test)]

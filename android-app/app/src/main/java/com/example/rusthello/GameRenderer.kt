@@ -1200,13 +1200,11 @@ void main() {
             if (prims.isEmpty()) continue
             val isLightNode = node.kind == "start_light"
             buildPropPlacement(track, node.sFrac, node.lat, node.scale, propPlace)
-            run {
-                val dxp = propPlace[12] - camPos[0]
-                val dzp = propPlace[14] - camPos[2]
-                val d2 = dxp * dxp + dzp * dzp
-                if (progIsDepth && d2 > 140f * 140f) continue
-                if (!progIsDepth && d2 > 460f * 460f) continue
-            }
+            val dxp = propPlace[12] - camPos[0]
+            val dzp = propPlace[14] - camPos[2]
+            val d2 = dxp * dxp + dzp * dzp
+            if (progIsDepth && d2 > 140f * 140f) continue
+            if (!progIsDepth && d2 > 460f * 460f) continue
             // local node transform
             Matrix.setIdentityM(tmpA, 0)
             Matrix.rotateM(tmpA, 0, 0f, 1f, 0f, 0f)

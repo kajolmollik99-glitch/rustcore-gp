@@ -61,6 +61,12 @@ jobs:
         cargo test
         cargo build --release --target aarch64-linux-android
 
+    - name: Generate deterministic 3D/audio assets
+      run: |
+        python3 --version
+        python3 tools/gen_assets.py --jobs 4
+        python3 tools/gen_assets.py --verify
+
     - name: Prepare jniLibs and build APK
       run: |
         mkdir -p android-app/app/src/main/jniLibs/arm64-v8a
@@ -68,6 +74,34 @@ jobs:
         chmod +x android-app/gradlew
         cd android-app
         ./gradlew assembleDebug --no-daemon
+
+    - name: Report APK and asset breakdown
+      run: |
+        APK=android-app/app/build/outputs/apk/debug/app-debug.apk
+        ls -lh "$APK"
+        python3 - <<'PY'
+        import subprocess, collections
+        out = subprocess.check_output(["unzip", "-l", "android-app/app/build/outputs/apk/debug/app-debug.apk"], text=True)
+        buckets = collections.OrderedDict()
+        total = 0
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0].isdigit():
+                size = int(parts[0]); name = parts[-1]
+                total += size
+                if name.startswith("assets/models/circuits/"): key = "assets/models/circuits"
+                elif name.startswith("assets/models/"): key = "assets/models"
+                elif name.startswith("assets/textures/teams/"): key = "assets/textures/teams"
+                elif name.startswith("assets/textures/circuits/"): key = "assets/textures/circuits"
+                elif name.startswith("assets/"): key = "assets (manifest/other)"
+                elif name.startswith("lib/"): key = "lib"
+                elif name.endswith(".dex"): key = "dex"
+                else: key = "other"
+                b = buckets.setdefault(key, [0, 0]); b[0] += 1; b[1] += size
+        print("APK uncompressed payload: %.2f MB" % (total / 1048576.0))
+        for k, (n, sz) in buckets.items():
+            print("  %-28s %4d files  %8.2f MB" % (k, n, sz / 1048576.0))
+        PY
 
     - name: Upload APK artifact
       uses: actions/upload-artifact@v4

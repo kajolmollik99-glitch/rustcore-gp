@@ -1,938 +1,2024 @@
 package com.example.rusthello
 
+import android.graphics.Bitmap
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import android.opengl.Matrix
-import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.Random
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
 
-/**
- * OpenGL ES 3.0 renderer: directional 3x3 PCF shadows, metallic-roughness PBR-ish
- * shader, procedural textured track, detailed F1 cars, skid-block sparks, exhaust
- * glow/heat shimmer sprites and a smoothed velocity-lead 2.5D camera.
- *
- * Poses and camera are interpolated with the controller's frame alpha between
- * fixed 60 Hz Rust snapshots. All GPU buffers/pools are created once in
- * [onSurfaceCreated]; per-frame code only reuses pre-allocated arrays.
- */
-class GameRenderer(
-    private val activity: MainActivity,
-    private val controller: GameController,
-    private val preset: GraphicsPreset
-) : GLSurfaceView.Renderer {
+private const val SHADOW_SIZE = 2048
+private const val MAX_POINT_LIGHTS = 8
+private const val PI_F = 3.141592653589793f
 
-    companion object {
-        private const val TAG = "RustCoreGP"
-        private const val CAR_COUNT = 6
-        private const val RIVAL_COUNT = 5
-        private const val RAD2DEG = (180.0 / PI).toFloat()
-        private const val FOV_Y = 42f
-        private const val CAMERA_ELEVATION_DEG = 61.5f
-        private const val CAMERA_ELEV_RAD = 61.5f * (PI.toFloat() / 180f)
-        private const val VISIBLE_SPAN_COEFF = 0.7678f // 2 * tan(FOV/2)
-        private const val SHADOW_HALF_EXTENT = 55f
-        private const val MAX_SPARKS = 192
-        private const val MAX_SPRITES = 384
-        private const val SPRITE_STRIDE = 10 // pos3 uv2 rgba4 mode1
-        private const val SPRITE_FLOATS_PER_QUAD = 6 * SPRITE_STRIDE
-        private const val SUN_DISTANCE = 120f
-        private const val SHADOW_FAR = 250f
+/** GPU vertex/index buffers for one GLB primitive. */
+private class GlPrim(
+    val vao: Int,
+    val vbo: Int,
+    val ibo: Int,
+    val indexCount: Int,
+    val indexType: Int,
+    val material: Int
+) {
+    fun dispose() {
+        GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+        GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
+        GLES30.glDeleteBuffers(1, intArrayOf(ibo), 0)
+    }
+}
 
-        private val SUN_DIR = floatArrayOf(0.42f, 0.82f, 0.39f).also { v ->
-            val l = kotlin.math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-            v[0] /= l; v[1] /= l; v[2] /= l
-        }
+private class GlNode(
+    val name: String,
+    val mesh: Int,
+    val tx: Float, val ty: Float, val tz: Float,
+    val rx: Float, val ry: Float, val rz: Float, val rw: Float,
+    val role: String?,
+    val kind: String?,
+    val side: String?,
+    val sFrac: Float,
+    val lat: Float,
+    val scale: Float,
+    val lightIndex: Int,
+    val hasExtras: Boolean
+)
 
-        @Volatile
-        private var cachedAtlas: TextureAtlas? = null
+private class GlModel(
+    val meshes: List<List<GlPrim>>,
+    val materials: List<GlbMaterial>,
+    val nodes: List<GlNode>,
+    val animations: List<String>
+) {
+    fun dispose() {
+        for (m in meshes) for (p in m) p.dispose()
+    }
+}
 
-        @Volatile
-        private var cachedTrackData: TrackData? = null
+/** Layer buffers for a generated track ribbon (pos3, normal3, uv2). */
+private class TrackLayer(
+    val vao: Int,
+    val vbo: Int,
+    val vertexCount: Int,
+    val texName: String
+) {
+    fun dispose() {
+        GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+        GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
+    }
+}
 
-        private fun getAtlas(): TextureAtlas {
-            var a = cachedAtlas
-            if (a == null) {
-                synchronized(GameRenderer::class.java) {
-                    a = cachedAtlas
-                    if (a == null) {
-                        a = TextureAtlas()
-                        cachedAtlas = a
-                    }
-                }
-            }
-            return a!!
-        }
+private class FxBatch(maxFloats: Int) {
+    val data = FloatArray(maxFloats)
+    val buffer: FloatBuffer = ByteBuffer.allocateDirect(maxFloats * 4)
+        .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+    val vao: Int
+    val vbo: Int
 
-        private fun getTrackData(activity: MainActivity): TrackData {
-            var d = cachedTrackData
-            if (d == null) {
-                synchronized(GameRenderer::class.java) {
-                    d = cachedTrackData
-                    if (d == null) {
-                        d = TrackData(activity.nativeTrackGeometry())
-                        cachedTrackData = d
-                    }
-                }
-            }
-            return d!!
-        }
+    init {
+        val va = IntArray(1); GLES30.glGenVertexArrays(1, va, 0); vao = va[0]
+        val vb = IntArray(1); GLES30.glGenBuffers(1, vb, 0); vbo = vb[0]
+        GLES30.glBindVertexArray(vao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, maxFloats * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 28, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 4, GLES30.GL_FLOAT, false, 28, 12)
+        GLES30.glBindVertexArray(0)
     }
 
-    private var atlas: TextureAtlas? = null
-    private var track: TrackMeshes? = null
-    private var carAssets: CarAssets? = null
+    fun upload(floats: Int) {
+        if (floats <= 0) return
+        buffer.clear()
+        buffer.put(data, 0, floats)
+        buffer.flip()
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, floats * 4, buffer)
+    }
 
-    private var mainProgram = 0
-    private var shadowProgram = 0
-    private var spriteProgram = 0
-    private var uMainModel = -1
-    private var uMainViewProj = -1
-    private var uMainLightVP = -1
-    private var uMainAlbedoMap = -1
-    private var uMainNormalRoughMap = -1
-    private var uMainShadowMap = -1
-    private var uMainCameraPos = -1
-    private var uMainSunDir = -1
-    private var uMainSunColor = -1
-    private var uMainSkyColor = -1
-    private var uMainGroundColor = -1
-    private var uMainTint = -1
-    private var uMainEmissive = -1
-    private var uMainRoughness = -1
-    private var uMainMetallic = -1
-    private var uMainUseTextures = -1
-    private var uMainShadowTexel = -1
-    private var uMainShadowStrength = -1
-    private var uShadowModel = -1
-    private var uShadowLightVP = -1
-    private var uSpriteViewProj = -1
-    private var uSpriteTime = -1
+    fun dispose() {
+        GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+        GLES30.glDeleteBuffers(1, intArrayOf(vbo), 0)
+    }
+}
 
-    private var viewportW = 0
-    private var viewportH = 0
-    private var shadowSize = 1024
+private class Particle(
+    var x: Float, var y: Float, var z: Float,
+    var vx: Float, var vy: Float, var vz: Float,
+    var life: Float, var maxLife: Float,
+    var r: Float, var g: Float, var b: Float, var a: Float,
+    var size: Float, var gravity: Float
+)
+
+class GameRenderer(private val controller: GameController) : GLSurfaceView.Renderer {
+    private var viewW = 1
+    private var viewH = 1
+    private var glReady = false
+    private var lastNs = 0L
+    private var timeSec = 0f
+
+    // Programs
+    private var pbrProg = 0
+    private var skyProg = 0
+    private var depthProg = 0
+    private var fxProg = 0
     private var shadowFbo = 0
     private var shadowTex = 0
-    private var shadowsReady = false
-    private var lastFrameNanos = 0L
-    private var sceneReady = false
-    private var lastCameraToken = -1
-    private var visDt = 0f
+    private var emptyVao = 0
 
-    private var anisoSupported = false
-    private var glMaxAniso = 1f
+    // Uniform locations
+    private val uPbr = HashMap<String, Int>()
+    private val uSky = HashMap<String, Int>()
+    private val uDepth = HashMap<String, Int>()
+    private val uFx = HashMap<String, Int>()
 
-    // Reused matrices.
-    private val viewM = FloatArray(16)
-    private val projM = FloatArray(16)
-    private val viewProjM = FloatArray(16)
-    private val lightViewM = FloatArray(16)
-    private val lightProjM = FloatArray(16)
-    private val lightVPM = FloatArray(16)
-    private val identityM = FloatArray(16)
-    private val tmpInVec = FloatArray(4)
-    private val tmpOutVec = FloatArray(4)
-    private val carMats = Array(CAR_COUNT) { FloatArray(16) }
-    private val wheelMats = Array(CAR_COUNT * 4) { FloatArray(16) }
-    private val flapMats = Array(CAR_COUNT) { FloatArray(16) }
+    // Resources
+    private var f1Model: GlModel? = null
+    private var safetyModel: GlModel? = null
+    private var propsModel: GlModel? = null
+    private var propsCircuit = -1
+    private val textures = HashMap<String, Int>()
+    private var trackLayers = ArrayList<TrackLayer>()
+    private var builtCircuit = -1
+    private var builtTrackRef: TrackData? = null
 
-    // Interpolated car state.
-    private val carActive = BooleanArray(CAR_COUNT) { it == 5 }
-    private val carX = FloatArray(CAR_COUNT)
-    private val carZ = FloatArray(CAR_COUNT)
-    private val carY = FloatArray(CAR_COUNT) { 0.025f }
-    private val carHeading = FloatArray(CAR_COUNT)
-    private val carSpeed = FloatArray(CAR_COUNT)
-    private val carSteer = FloatArray(CAR_COUNT)
-    private val carBrake = FloatArray(CAR_COUNT)
-    private val carDrsOpen = FloatArray(CAR_COUNT)
-    private val carSpin = FloatArray(CAR_COUNT)
-    private val carCompound = IntArray(CAR_COUNT) { 1 }
+    // Dynamic buffers
+    private var pointBatch: FxBatch? = null
+    private var lineBatch: FxBatch? = null
+    private var skidBatch: FxBatch? = null
+    private var skidCount = 0
+    private val particles = ArrayList<Particle>(512)
+    private val rng = Random(90210L)
+    private val skidLast = FloatArray(4)
+    private var skidLastValid = false
+    private val rainDrops = FloatArray(700 * 4)
+    private var rainInit = false
 
-    // Camera.
-    private var cameraReady = false
-    private var camTargetX = 0f
-    private var camTargetZ = 0f
-    private var camDist = 190f
-    private var camEyeX = 0f
-    private var camEyeY = 150f
-    private var camEyeZ = 100f
-    private var camRightX = 1f
-    private var camRightY = 0f
-    private var camRightZ = 0f
-    private var camUpX = 0f
-    private var camUpY = 1f
-    private var camUpZ = 0f
+    // Camera
+    var cameraMode = 0
+        private set
+    private val camPos = FloatArray(3)
+    private val camTarget = FloatArray(3)
+    private val camUp = floatArrayOf(0f, 1f, 0f)
+    private var camInit = false
+    private val trackCamPos = FloatArray(3)
+    private var trackCamValid = false
+    private var viewMatrix = FloatArray(16)
+    private var projMatrix = FloatArray(16)
+    private var viewProj = FloatArray(16)
+    private var invViewProj = FloatArray(16)
+    private var lightSpace = FloatArray(16)
 
-    // Spark pool.
-    private val sparkX = FloatArray(MAX_SPARKS)
-    private val sparkY = FloatArray(MAX_SPARKS)
-    private val sparkZ = FloatArray(MAX_SPARKS)
-    private val sparkVx = FloatArray(MAX_SPARKS)
-    private val sparkVy = FloatArray(MAX_SPARKS)
-    private val sparkVz = FloatArray(MAX_SPARKS)
-    private val sparkLife = FloatArray(MAX_SPARKS)
-    private val sparkMaxLife = FloatArray(MAX_SPARKS)
-    private val sparkSize = FloatArray(MAX_SPARKS)
-    private var sparkCursor = 0
-    private var sparkAccum = 0f
-    private var rngState = 0x1234567
+    // Interpolated per-car state
+    private val carWorld = Array(20) { FloatArray(3) }
+    private val carFwd = Array(20) { FloatArray(3) }
+    private val carRight = Array(20) { FloatArray(3) }
+    private val carHeading = FloatArray(20)
+    private val carSpeed = FloatArray(20)
+    private val carElev = FloatArray(20)
+    private val wheelSpin = FloatArray(20)
+    private val drsAnim = FloatArray(20)
+    private var safetyWorld = FloatArray(3)
+    private var safetyHeading = 0f
+    private var safetyActive = false
 
-    // Sprite dynamic buffer (one pre-allocated VBO/array, updated with glBufferSubData).
-    private var spriteVao = 0
-    private var spriteVbo = 0
-    private var spriteFloatCount = 0
-    private val spriteVertices = FloatArray(MAX_SPRITES * SPRITE_FLOATS_PER_QUAD)
-    private val spriteScratch: FloatBuffer = ByteBuffer
-        .allocateDirect(MAX_SPRITES * SPRITE_FLOATS_PER_QUAD * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
+    // Environment derived from track + weather
+    private var sunDir = floatArrayOf(0.4f, 0.8f, 0.4f)
+    private var sunColor = floatArrayOf(1.0f, 0.96f, 0.88f)
+    private var ambient = floatArrayOf(0.32f, 0.36f, 0.44f)
+    private var fogColor = floatArrayOf(0.55f, 0.66f, 0.80f)
+    private var skyTop = floatArrayOf(0.12f, 0.34f, 0.72f)
+    private var skyHorizon = floatArrayOf(0.68f, 0.82f, 0.94f)
+    private var fogDensity = 0.0032f
+    private var nightAmount = 0f
+    private val pointLights = FloatArray(MAX_POINT_LIGHTS * 4)
+    private var pointLightColors = FloatArray(MAX_POINT_LIGHTS * 3)
+    private var numPointLights = 0
+
+    // Scratch matrices
+    private val tmpM = FloatArray(16)
+    private val tmpA = FloatArray(16)
+    private val tmpB = FloatArray(16)
+    private val tmpC = FloatArray(16)
+    private val propPlace = FloatArray(16)
+    private val sampleTmp = FloatArray(10)
+    private val worldTmp = FloatArray(10)
+
+    fun cycleCamera() {
+        cameraMode = (cameraMode + 1) % 5
+    }
+
+    fun cameraName(): String = when (cameraMode) {
+        0 -> "CHASE"; 1 -> "T-CAM"; 2 -> "HELMET"; 3 -> "TRACKSIDE"; else -> "REPLAY"
+    }
 
     // ------------------------------------------------------------------
-    // GLSurfaceView.Renderer lifecycle
+    // Shaders
     // ------------------------------------------------------------------
+    private val pbrVert = """#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUv;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+uniform mat4 uLightSpace;
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUv;
+out vec4 vShadow;
+void main() {
+    vec4 wp = uModel * vec4(aPos, 1.0);
+    vWorldPos = wp.xyz;
+    mat3 nm = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz);
+    vNormal = normalize(nm * aNormal);
+    vUv = aUv;
+    vShadow = uLightSpace * wp;
+    gl_Position = uViewProj * wp;
+}
+"""
 
+    private val pbrFrag = """#version 300 es
+precision highp float;
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUv;
+in vec4 vShadow;
+uniform sampler2D uAlbedoTex;
+uniform sampler2D uNormalTex;
+uniform sampler2D uRoughTex;
+uniform sampler2D uShadowMap;
+uniform int uTexMode; // 0 none, 1 full PBR texture set, 2 albedo only
+uniform vec3 uBaseColor;
+uniform float uMetallic;
+uniform float uRoughness;
+uniform vec3 uEmissive;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uAmbient;
+uniform float uWetness;
+uniform float uRain;
+uniform float uFogDensity;
+uniform vec3 uFogColor;
+uniform vec4 uLights[8];
+uniform vec3 uLightColor[8];
+uniform int uNumLights;
+uniform float uNight;
+uniform float uHeadlight;
+uniform vec3 uPlayerPos;
+uniform vec3 uPlayerFwd;
+uniform float uAlpha;
+uniform float uShadowStrength;
+uniform float uKeel; // extra wetness brightness delta for tunnel etc.
+out vec4 fragColor;
+
+const float PI = 3.14159265359;
+
+float shadowFactor(vec4 sc) {
+    vec3 p = sc.xyz / sc.w;
+    p = p * 0.5 + 0.5;
+    if (p.x < 0.002 || p.x > 0.998 || p.y < 0.002 || p.y > 0.998 || p.z > 1.0) return 1.0;
+    float bias = 0.0018;
+    vec2 texel = vec2(1.0 / 2048.0);
+    float acc = 0.0;
+    for (int x = -1; x <= 1; x++) {
+        for (int y = -1; y <= 1; y++) {
+            float d = texture(uShadowMap, p.xy + vec2(float(x), float(y)) * texel * 1.6).r;
+            acc += (p.z - bias <= d) ? 1.0 : 0.0;
+        }
+    }
+    return acc / 9.0;
+}
+
+float ggx(vec3 N, vec3 V, vec3 L, float rough, vec3 F0) {
+    vec3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 0.001);
+    float a = rough * rough;
+    float a2 = a * a;
+    float d = (NdotH * NdotH * (a2 - 1.0) + 1.0);
+    float D = a2 / (PI * d * d + 1e-5);
+    float k = (rough + 1.0);
+    k = k * k / 8.0;
+    float G = (NdotL / (NdotL * (1.0 - k) + k + 1e-5)) * (NdotV / (NdotV * (1.0 - k) + k + 1e-5));
+    vec3 F = F0 + (1.0 - F0) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+    return max(dot(N, L), 0.0) * (D * G * max(dot(F, vec3(1.0)) / 3.0, 0.0) * 1.6);
+}
+
+vec3 shade(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float rough, float metal, vec3 F0) {
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return vec3(0.0);
+    vec3 diff = albedo * (1.0 - metal) / PI;
+    float spec = ggx(N, V, L, rough, F0);
+    return radiance * NdotL * (diff + F0 * spec);
+}
+
+void main() {
+    vec3 albedo = uBaseColor;
+    float rough = uRoughness;
+    float metal = uMetallic;
+    vec3 N = normalize(vNormal);
+    vec3 T = normalize(cross(N, vec3(0.0, 1.0, 0.0) + vec3(0.001, 0.0, 0.0)));
+    vec3 B = cross(N, T);
+    if (uTexMode == 1) {
+        albedo *= texture(uAlbedoTex, vUv).rgb;
+        rough *= clamp(texture(uRoughTex, vUv).r, 0.05, 1.0);
+        vec3 nm = texture(uNormalTex, vUv).xyz * 2.0 - 1.0;
+        N = normalize(N + (T * nm.x + B * nm.y) * 0.45);
+    } else if (uTexMode == 2) {
+        albedo *= texture(uAlbedoTex, vUv).rgb;
+    }
+    if (uNight > 0.5) {
+        albedo *= (0.86 + 0.14 * uNight);
+    }
+    float wet = clamp(uWetness, 0.0, 1.0);
+    albedo *= mix(1.0, 0.70, wet);
+    rough = mix(rough, max(0.08, rough * 0.30), wet * 0.85);
+    rough = clamp(rough, 0.045, 1.0);
+
+    vec3 V = normalize(uCamPos - vWorldPos);
+    vec3 F0 = mix(vec3(0.04), albedo, metal);
+    vec3 L = normalize(uSunDir);
+    float sh = mix(1.0, shadowFactor(vShadow), uShadowStrength);
+    vec3 color = shade(N, V, L, uSunColor * sh, albedo, rough, metal, F0);
+    // Hemisphere ambient
+    float hemi = 0.5 + 0.5 * N.y;
+    vec3 amb = mix(uAmbient * 0.55, uAmbient * 1.15, hemi);
+    color += albedo * (1.0 - metal) * amb;
+    vec3 R = reflect(-V, N);
+    color += (uAmbient * 0.35) * metal * (0.2 + 0.8 * pow(max(dot(R, N), 0.0), 2.0)) * F0;
+
+    // Point lights (floodlights, tunnel lamps, player headlight).
+    vec3 pl = vec3(0.0);
+    for (int i = 0; i < 8; i++) {
+        if (i >= uNumLights) break;
+        vec3 lp = uLights[i].xyz;
+        float range = uLights[i].w;
+        vec3 toL = lp - vWorldPos;
+        float dist = length(toL);
+        if (dist > range) continue;
+        vec3 Lp = toL / max(dist, 0.001);
+        float atten = pow(clamp(1.0 - dist / range, 0.0, 1.0), 1.8);
+        if (i == uNumLights - 1 && uHeadlight > 0.0) {
+            float cone = smoothstep(0.55, 0.92, dot(-Lp, normalize(uPlayerFwd)));
+            atten *= mix(0.25, 1.0, cone) * uHeadlight;
+        }
+        vec3 lc = uLightColor[i];
+        color += shade(N, V, Lp, lc * atten * 1.35, albedo, rough, metal, F0);
+        pl += lc * atten;
+    }
+    color += uEmissive * (1.0 + 2.2 * uNight);
+
+    // Fine grain rain sheen along silhouette.
+    if (uRain > 0.02) {
+        float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+        color += vec3(0.55, 0.62, 0.70) * rim * uRain * 0.10;
+    }
+
+    float distCam = length(uCamPos - vWorldPos);
+    float fog = 1.0 - exp(-distCam * uFogDensity);
+    fog = clamp(fog, 0.0, 0.92);
+    color = mix(color, uFogColor, fog);
+    color = color / (color + vec3(1.0)) * 1.12;
+    color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+    fragColor = vec4(color, uAlpha);
+}
+"""
+
+    private val skyVert = """#version 300 es
+precision highp float;
+out vec2 vNdc;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+    vNdc = p;
+    gl_Position = vec4(p, 1.0, 1.0);
+}
+"""
+
+    private val skyFrag = """#version 300 es
+precision highp float;
+in vec2 vNdc;
+out vec4 fragColor;
+uniform mat4 uInvViewProj;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uSkyTop;
+uniform vec3 uSkyHorizon;
+uniform vec3 uFogColor;
+uniform float uNight;
+uniform float uRain;
+void main() {
+    vec4 far = uInvViewProj * vec4(vNdc, 1.0, 1.0);
+    vec3 dir = normalize(far.xyz / far.w - uCamPos);
+    float h = clamp(dir.y, -0.20, 1.0);
+    float t = pow(clamp(h * 1.15 + 0.05, 0.0, 1.0), 0.55);
+    vec3 col = mix(uSkyHorizon, uSkyTop, t);
+    if (h < 0.0) col = mix(uSkyHorizon, uFogColor, clamp(-h * 4.0, 0.0, 1.0));
+    // Sun / moon glow and disc
+    float sd = max(dot(dir, normalize(uSunDir)), 0.0);
+    col += uSunColor * (pow(sd, 520.0) * 5.0 + pow(sd, 18.0) * 0.22);
+    if (uNight > 0.5) {
+        vec3 g = floor(dir * 210.0);
+        float star = fract(sin(dot(g, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        float glow = step(0.9972, star) * smoothstep(0.02, 0.30, dir.y);
+        col += vec3(0.85, 0.92, 1.0) * glow * uNight * (0.55 + 0.45 * sin(star * 80.0));
+    }
+    // Soft cloud bands
+    float c = sin(dir.x * 9.0 + dir.z * 5.0) * 0.5 + 0.5;
+    c *= sin(dir.z * 14.0 - dir.x * 4.0) * 0.5 + 0.5;
+    col = mix(col, col * 1.12 + 0.04, c * 0.25 * (1.0 - uNight));
+    // Rain overcast desaturation
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(col, vec3(lum) * vec3(0.72, 0.76, 0.82), uRain * 0.62);
+    col += (sin(dir.x * 141.0 + dir.y * 93.0) * sin(dir.z * 117.0)) * 0.008 * uRain;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+"""
+
+    private val depthVert = """#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+uniform mat4 uModel;
+uniform mat4 uLightSpace;
+void main() {
+    gl_Position = uLightSpace * uModel * vec4(aPos, 1.0);
+}
+"""
+
+    private val depthFrag = """#version 300 es
+precision highp float;
+void main() {
+    vec4 c = vec4(gl_FragCoord.z, gl_FragCoord.z, gl_FragCoord.z, 1.0);
+    gl_FragDepth = gl_FragCoord.z;
+}
+"""
+    // Unused variable guard for some GLES drivers: use plain depth output.
+    private val depthFragSimple = """#version 300 es
+precision highp float;
+void main() { }
+"""
+
+    private val fxVert = """#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec4 aColor;
+uniform mat4 uViewProj;
+uniform float uPointScale;
+out vec4 vColor;
+void main() {
+    vec4 p = uViewProj * vec4(aPos, 1.0);
+    gl_Position = p;
+    gl_PointSize = clamp(uPointScale / max(p.w, 0.4), 1.0, 48.0);
+    vColor = aColor;
+}
+"""
+
+    private val fxFrag = """#version 300 es
+precision highp float;
+in vec4 vColor;
+uniform int uRound;
+out vec4 fragColor;
+void main() {
+    if (uRound == 1) {
+        vec2 c = gl_PointCoord - vec2(0.5);
+        if (dot(c, c) > 0.25) discard;
+    }
+    fragColor = vColor;
+}
+"""
+    // ------------------------------------------------------------------
+    // GL lifecycle
+    // ------------------------------------------------------------------
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        Matrix.setIdentityM(identityM, 0)
-        val version = GLES30.glGetString(GLES30.GL_VERSION) ?: "unknown"
-        var extensions = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
-        if (extensions.isEmpty()) {
-            // Some ES3 drivers only expose the indexed extension list.
-            val numExt = IntArray(1)
-            GLES30.glGetIntegerv(GLES30.GL_NUM_EXTENSIONS, numExt, 0)
-            if (numExt[0] > 0) {
-                val sb = StringBuilder()
-                for (i in 0 until numExt[0]) {
-                    val e = GLES30.glGetStringi(GLES30.GL_EXTENSIONS, i)
-                    if (e != null) {
-                        sb.append(e).append(' ')
-                    }
-                }
-                extensions = sb.toString()
-            }
-        }
-        anisoSupported = extensions.contains("GL_EXT_texture_filter_anisotropic")
-        glMaxAniso = 1f
-        if (anisoSupported) {
-            val arr = FloatArray(1)
-            GLES30.glGetFloatv(TextureAtlas.GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, arr, 0)
-            glMaxAniso = if (arr[0].isFinite() && arr[0] > 1f) arr[0] else 1f
-        }
-        Log.i(TAG, "GLES $version | preset=${preset.label} | aniso=${if (anisoSupported) min(preset.maxAnisotropy, glMaxAniso) else 1f}x")
-
-        mainProgram = Shaders.createProgram(Shaders.MAIN_VERT, Shaders.MAIN_FRAG)
-        shadowProgram = Shaders.createProgram(Shaders.SHADOW_VERT, Shaders.SHADOW_FRAG)
-        spriteProgram = Shaders.createProgram(Shaders.SPRITE_VERT, Shaders.SPRITE_FRAG)
-        cacheUniforms()
-        setupSpriteBuffer()
-
-        atlas = getAtlas().also {
-            it.upload(preset.maxAnisotropy, anisoSupported, glMaxAniso)
-        }
-        val td = getTrackData(activity)
-        // A new EGL context invalidates every previous GPU handle, so recreate
-        // all GPU-side meshes from the cached CPU descriptions.
-        track = buildTrackMeshes(td)
-        carAssets = buildCarAssets()
-        setupShadowFramebuffer(preset.shadowSize)
-
+        GLES30.glClearColor(0.05f, 0.07f, 0.10f, 1f)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDepthFunc(GLES30.GL_LEQUAL)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
-        GLES30.glDisable(GLES30.GL_BLEND)
-        lastFrameNanos = 0L
-        sceneReady = false
-        cameraReady = false
-        lastCameraToken = -1
-        clearSparks()
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+
+        pbrProg = buildProgram(pbrVert, pbrFrag)
+        skyProg = buildProgram(skyVert, skyFrag)
+        depthProg = buildProgram(depthVert, depthFragSimple)
+        fxProg = buildProgram(fxVert, fxFrag)
+        cacheUniforms(pbrProg, uPbr, listOf("uModel", "uViewProj", "uLightSpace", "uAlbedoTex", "uNormalTex",
+            "uRoughTex", "uShadowMap", "uTexMode", "uBaseColor", "uMetallic", "uRoughness", "uEmissive",
+            "uCamPos", "uSunDir", "uSunColor", "uAmbient", "uWetness", "uRain", "uFogDensity", "uFogColor",
+            "uLights[0]", "uLightColor[0]", "uNumLights", "uNight", "uHeadlight", "uPlayerPos", "uPlayerFwd",
+            "uAlpha", "uShadowStrength", "uKeel"))
+        cacheUniforms(skyProg, uSky, listOf("uInvViewProj", "uCamPos", "uSunDir", "uSunColor", "uSkyTop",
+            "uSkyHorizon", "uFogColor", "uNight", "uRain"))
+        cacheUniforms(depthProg, uDepth, listOf("uModel", "uLightSpace"))
+        cacheUniforms(fxProg, uFx, listOf("uViewProj", "uPointScale", "uRound"))
+
+        val va = IntArray(1); GLES30.glGenVertexArrays(1, va, 0); emptyVao = va[0]
+        createShadowTarget()
+        textures.clear()
+        propsModel = null
+        f1Model = loadModel("models/f1_car.glb")
+        safetyModel = loadModel("models/safety_car.glb")
+        propsCircuit = -1
+        builtCircuit = -1
+        builtTrackRef = null
+        glReady = true
+        camInit = false
+        skidCount = 0
+        skidLastValid = false
+        rainInit = false
+        particles.clear()
+        val maxParticles = 420
+        pointBatch = FxBatch(maxParticles * 7)
+        lineBatch = FxBatch(700 * 2 * 7)
+        skidBatch = FxBatch(900 * 6 * 7)
+        trackLayers.forEach { it.dispose() }
+        trackLayers.clear()
     }
 
-    private fun cacheUniforms() {
-        uMainModel = GLES30.glGetUniformLocation(mainProgram, "uModel")
-        uMainViewProj = GLES30.glGetUniformLocation(mainProgram, "uViewProj")
-        uMainLightVP = GLES30.glGetUniformLocation(mainProgram, "uLightVP")
-        uMainAlbedoMap = GLES30.glGetUniformLocation(mainProgram, "uAlbedoMap")
-        uMainNormalRoughMap = GLES30.glGetUniformLocation(mainProgram, "uNormalRoughMap")
-        uMainShadowMap = GLES30.glGetUniformLocation(mainProgram, "uShadowMap")
-        uMainCameraPos = GLES30.glGetUniformLocation(mainProgram, "uCameraPos")
-        uMainSunDir = GLES30.glGetUniformLocation(mainProgram, "uSunDir")
-        uMainSunColor = GLES30.glGetUniformLocation(mainProgram, "uSunColor")
-        uMainSkyColor = GLES30.glGetUniformLocation(mainProgram, "uSkyColor")
-        uMainGroundColor = GLES30.glGetUniformLocation(mainProgram, "uGroundColor")
-        uMainTint = GLES30.glGetUniformLocation(mainProgram, "uTint")
-        uMainEmissive = GLES30.glGetUniformLocation(mainProgram, "uEmissive")
-        uMainRoughness = GLES30.glGetUniformLocation(mainProgram, "uRoughness")
-        uMainMetallic = GLES30.glGetUniformLocation(mainProgram, "uMetallic")
-        uMainUseTextures = GLES30.glGetUniformLocation(mainProgram, "uUseTextures")
-        uMainShadowTexel = GLES30.glGetUniformLocation(mainProgram, "uShadowTexel")
-        uMainShadowStrength = GLES30.glGetUniformLocation(mainProgram, "uShadowStrength")
-
-        GLES30.glUseProgram(mainProgram)
-        GLES30.glUniform1i(uMainAlbedoMap, 0)
-        GLES30.glUniform1i(uMainNormalRoughMap, 1)
-        GLES30.glUniform1i(uMainShadowMap, 2)
-
-        uShadowModel = GLES30.glGetUniformLocation(shadowProgram, "uModel")
-        uShadowLightVP = GLES30.glGetUniformLocation(shadowProgram, "uLightVP")
-        uSpriteViewProj = GLES30.glGetUniformLocation(spriteProgram, "uViewProj")
-        uSpriteTime = GLES30.glGetUniformLocation(spriteProgram, "uTime")
-        GLES30.glUseProgram(0)
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewW = max(1, width)
+        viewH = max(1, height)
+        GLES30.glViewport(0, 0, viewW, viewH)
     }
 
-    private fun setupSpriteBuffer() {
-        val vaoArr = IntArray(1)
-        val bufArr = IntArray(1)
-        GLES30.glGenVertexArrays(1, vaoArr, 0)
-        GLES30.glGenBuffers(1, bufArr, 0)
-        spriteVao = vaoArr[0]
-        spriteVbo = bufArr[0]
-        GLES30.glBindVertexArray(spriteVao)
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, spriteVbo)
-        GLES30.glBufferData(
-            GLES30.GL_ARRAY_BUFFER,
-            spriteVertices.size * 4,
-            null,
-            GLES30.GL_DYNAMIC_DRAW
-        )
-        val stride = SPRITE_STRIDE * 4
-        GLES30.glEnableVertexAttribArray(Shaders.SPR_ATTR_POS)
-        GLES30.glVertexAttribPointer(Shaders.SPR_ATTR_POS, 3, GLES30.GL_FLOAT, false, stride, 0)
-        GLES30.glEnableVertexAttribArray(Shaders.SPR_ATTR_UV)
-        GLES30.glVertexAttribPointer(Shaders.SPR_ATTR_UV, 2, GLES30.GL_FLOAT, false, stride, 12)
-        GLES30.glEnableVertexAttribArray(Shaders.SPR_ATTR_COLOR)
-        GLES30.glVertexAttribPointer(Shaders.SPR_ATTR_COLOR, 4, GLES30.GL_FLOAT, false, stride, 20)
-        GLES30.glEnableVertexAttribArray(Shaders.SPR_ATTR_MODE)
-        GLES30.glVertexAttribPointer(Shaders.SPR_ATTR_MODE, 1, GLES30.GL_FLOAT, false, stride, 36)
-        GLES30.glBindVertexArray(0)
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    private fun buildProgram(vs: String, fs: String): Int {
+        val v = compileShader(GLES30.GL_VERTEX_SHADER, vs)
+        val f = compileShader(GLES30.GL_FRAGMENT_SHADER, fs)
+        val p = GLES30.glCreateProgram()
+        GLES30.glAttachShader(p, v)
+        GLES30.glAttachShader(p, f)
+        GLES30.glLinkProgram(p)
+        val ok = IntArray(1)
+        GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            val log = GLES30.glGetProgramInfoLog(p)
+            android.util.Log.e("RustCoreGP", "Program link failed: $log")
+        }
+        GLES30.glDeleteShader(v)
+        GLES30.glDeleteShader(f)
+        return p
     }
 
-    private fun setupShadowFramebuffer(size: Int) {
-        shadowSize = size
-        shadowsReady = false
-        val texArr = IntArray(1)
-        val fboArr = IntArray(1)
-        GLES30.glGenTextures(1, texArr, 0)
-        GLES30.glGenFramebuffers(1, fboArr, 0)
-        shadowTex = texArr[0]
-        shadowFbo = fboArr[0]
+    private fun compileShader(type: Int, src: String): Int {
+        val s = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(s, src)
+        GLES30.glCompileShader(s)
+        val ok = IntArray(1)
+        GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            val log = GLES30.glGetShaderInfoLog(s)
+            android.util.Log.e("RustCoreGP", "Shader compile failed: $log")
+            throw RuntimeException("Shader compile failed: $log")
+        }
+        return s
+    }
+
+    private fun cacheUniforms(prog: Int, map: HashMap<String, Int>, names: List<String>) {
+        map.clear()
+        for (n in names) map[n] = GLES30.glGetUniformLocation(prog, n)
+    }
+
+    private fun u(map: HashMap<String, Int>, name: String): Int = map[name] ?: -1
+
+    private fun createShadowTarget() {
+        if (shadowFbo != 0) return
+        val fbo = IntArray(1); GLES30.glGenFramebuffers(1, fbo, 0); shadowFbo = fbo[0]
+        val tex = IntArray(1); GLES30.glGenTextures(1, tex, 0); shadowTex = tex[0]
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_DEPTH_COMPONENT24,
-            size, size, 0, GLES30.GL_DEPTH_COMPONENT, GLES30.GL_UNSIGNED_INT, null
-        )
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE,
+            0, GLES30.GL_DEPTH_COMPONENT, GLES30.GL_UNSIGNED_INT, null)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, shadowFbo)
-        GLES30.glFramebufferTexture2D(
-            GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT,
-            GLES30.GL_TEXTURE_2D, shadowTex, 0
-        )
-        GLES30.glDrawBuffers(1, intArrayOf(GLES30.GL_NONE), 0)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT, GLES30.GL_TEXTURE_2D, shadowTex, 0)
+        GLES30.glDrawBuffers(0, intArrayOf(GLES30.GL_NONE), 0)
         GLES30.glReadBuffer(GLES30.GL_NONE)
         val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
-        shadowsReady = status == GLES30.GL_FRAMEBUFFER_COMPLETE
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            android.util.Log.e("RustCoreGP", "Shadow FBO incomplete: $status")
+        }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-        if (!shadowsReady) {
-            Log.w(TAG, "Shadow FBO incomplete (0x${Integer.toHexString(status)}), shadows disabled")
+    }
+
+    // ------------------------------------------------------------------
+    // Model and texture loading
+    // ------------------------------------------------------------------
+    private fun loadModel(path: String): GlModel? {
+        val assets = MainActivity.appAssets ?: return null
+        val model = ModelLoader.loadGlb(assets, path) ?: return null
+        val gpuMeshes = ArrayList<List<GlPrim>>()
+        for (mesh in model.meshes) {
+            val prims = ArrayList<GlPrim>()
+            for (p in mesh.primitives) {
+                val n = p.positions.size / 3
+                val inter = FloatArray(n * 8)
+                for (i in 0 until n) {
+                    inter[i * 8 + 0] = p.positions[i * 3 + 0]
+                    inter[i * 8 + 1] = p.positions[i * 3 + 1]
+                    inter[i * 8 + 2] = p.positions[i * 3 + 2]
+                    inter[i * 8 + 3] = p.normals[i * 3 + 0]
+                    inter[i * 8 + 4] = p.normals[i * 3 + 1]
+                    inter[i * 8 + 5] = p.normals[i * 3 + 2]
+                    inter[i * 8 + 6] = (p.positions[i * 3 + 0] + p.positions[i * 3 + 2]) * 0.25f
+                    inter[i * 8 + 7] = p.positions[i * 3 + 1] * 0.5f
+                }
+                val vbo = IntArray(1); GLES30.glGenBuffers(1, vbo, 0)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo[0])
+                val fb = ByteBuffer.allocateDirect(inter.size * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                fb.put(inter); fb.flip()
+                GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, inter.size * 4, fb, GLES30.GL_STATIC_DRAW)
+                val ibo = IntArray(1); GLES30.glGenBuffers(1, ibo, 0)
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo[0])
+                var maxIdx = 0
+                for (ix in p.indices) if (ix > maxIdx) maxIdx = ix
+                val useShort = maxIdx < 65535
+                val indexType: Int
+                val indexBytes: ByteBuffer
+                if (useShort) {
+                    indexType = GLES30.GL_UNSIGNED_SHORT
+                    indexBytes = ByteBuffer.allocateDirect(p.indices.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    val sb = indexBytes.asShortBuffer()
+                    for (ix in p.indices) sb.put(ix.toShort())
+                    GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, p.indices.size * 2, indexBytes, GLES30.GL_STATIC_DRAW)
+                } else {
+                    indexType = GLES30.GL_UNSIGNED_INT
+                    indexBytes = ByteBuffer.allocateDirect(p.indices.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+                    val ib = indexBytes.asIntBuffer()
+                    for (ix in p.indices) ib.put(ix)
+                    GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, p.indices.size * 4, indexBytes, GLES30.GL_STATIC_DRAW)
+                }
+                val vao = IntArray(1); GLES30.glGenVertexArrays(1, vao, 0)
+                GLES30.glBindVertexArray(vao[0])
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo[0])
+                GLES30.glEnableVertexAttribArray(0)
+                GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 32, 0)
+                GLES30.glEnableVertexAttribArray(1)
+                GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, 32, 12)
+                GLES30.glEnableVertexAttribArray(2)
+                GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, 32, 24)
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibo[0])
+                GLES30.glBindVertexArray(0)
+                prims.add(GlPrim(vao[0], vbo[0], ibo[0], p.indices.size, indexType, p.material))
+            }
+            gpuMeshes.add(prims)
+        }
+        val nodes = ArrayList<GlNode>()
+        for (n in model.nodes) {
+            nodes.add(GlNode(
+                n.name, n.mesh, n.translation[0], n.translation[1], n.translation[2],
+                n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3],
+                n.extraString("role"), n.extraString("kind"), n.extraString("side"),
+                n.extraFloat("s_frac", 0f), n.extraFloat("lat", 0f), n.extraFloat("scale", 1f),
+                n.extraInt("index", -1), n.extras != null
+            ))
+        }
+        return GlModel(gpuMeshes, model.materials, nodes, model.animations)
+    }
+
+    private fun getTexture(path: String): Int {
+        textures[path]?.let { return it }
+        val assets = MainActivity.appAssets ?: return 0
+        val bmp: Bitmap = ModelLoader.loadBitmap(assets, path, 512) ?: return 0
+        val ids = IntArray(1); GLES30.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        bmp.recycle()
+        textures[path] = id
+        return id
+    }
+
+    private fun circuitSlug(): String = GameController.CIRCUIT_IDS[
+        controller.track.circuitId.coerceIn(0, GameController.CIRCUIT_IDS.size - 1)]
+
+    private fun loadCircuitResources() {
+        val track = controller.track
+        if (track === builtTrackRef && builtCircuit == track.circuitId && trackLayers.isNotEmpty()) return
+        if (track.n < 3) return
+        for (layer in trackLayers) layer.dispose()
+        trackLayers.clear()
+        if (propsModel != null && propsCircuit != track.circuitId) {
+            propsModel?.dispose()
+            propsModel = null
+        }
+        if (propsModel == null) {
+            val cid = circuitSlug()
+            propsModel = loadModel("models/circuits/${cid}_props.glb")
+            propsCircuit = track.circuitId
+        }
+        buildTrackLayers(track)
+        builtTrackRef = track
+        builtCircuit = track.circuitId
+    }
+
+    // ------------------------------------------------------------------
+    // Track geometry generation from TrackData ribbons
+    // ------------------------------------------------------------------
+    private fun buildTrackLayers(track: TrackData) {
+        val slug = circuitSlug()
+        val segs = 900
+        val asphalt = ArrayList<Float>(segs * 6 * 8)
+        val kerb = ArrayList<Float>(segs * 6 * 8 * 2)
+        val runoff = ArrayList<Float>(segs * 6 * 8 * 2)
+        val grass = ArrayList<Float>(segs * 6 * 8 * 2)
+        val walls = ArrayList<Float>(segs * 6 * 8 * 2)
+        val hw = track.halfWidth
+        val kw = track.kerbWidth
+        val rw = track.runoffWidth
+        val total = track.totalLen
+
+        fun posAt(s: Float, lat: Float, hOff: Float): FloatArray {
+            track.worldAt(s, lat, hOff, worldTmp)
+            val elev = worldTmp[7]
+            val bank = worldTmp[8]
+            val y = elev + lat * sin(bank) + hOff
+            return floatArrayOf(worldTmp[0], y, worldTmp[2], worldTmp[5], worldTmp[6], worldTmp[3], worldTmp[4], bank)
+        }
+
+        fun addQuad(arr: ArrayList<Float>, p00: FloatArray, p01: FloatArray, p10: FloatArray, p11: FloatArray,
+                    u0: Float, u1: Float, v0: Float, v1: Float, nOut: FloatArray) {
+            fun emit(p: FloatArray, u: Float, v: Float) {
+                arr.add(p[0]); arr.add(p[1]); arr.add(p[2])
+                arr.add(nOut[0]); arr.add(nOut[1]); arr.add(nOut[2])
+                arr.add(u); arr.add(v)
+            }
+            val nx = nOut[0]; val ny = nOut[1]; val nz = nOut[2]
+            arr.add(p00[0]); arr.add(p00[1]); arr.add(p00[2]); arr.add(nx); arr.add(ny); arr.add(nz); arr.add(u0); arr.add(v0)
+            arr.add(p10[0]); arr.add(p10[1]); arr.add(p10[2]); arr.add(nx); arr.add(ny); arr.add(nz); arr.add(u1); arr.add(v0)
+            arr.add(p01[0]); arr.add(p01[1]); arr.add(p01[2]); arr.add(nx); arr.add(ny); arr.add(nz); arr.add(u0); arr.add(v1)
+            arr.add(p10[0]); arr.add(p10[1]); arr.add(p10[2]); arr.add(nx); arr.add(ny); arr.add(nz); arr.add(u1); arr.add(v0)
+            arr.add(p11[0]); arr.add(p11[1]); arr.add(p11[2]); arr.add(nx); arr.add(ny); arr.add(nz); arr.add(u1); arr.add(v1)
+            arr.add(p01[0]); arr.add(p01[1]); arr.add(p01[2]); arr.add(nx); arr.add(ny); arr.add(nz); arr.add(u0); arr.add(v1)
+        }
+
+        val up = floatArrayOf(0f, 1f, 0f)
+        for (j in 0 until segs) {
+            val s0 = total * j / segs
+            val s1 = total * (j + 1) / segs
+            val v0 = s0 / 6f
+            val v1 = s1 / 6f
+            // Asphalt ribbon
+            val aL0 = posAt(s0, -hw, 0.01f); val aR0 = posAt(s0, hw, 0.01f)
+            val aL1 = posAt(s1, -hw, 0.01f); val aR1 = posAt(s1, hw, 0.01f)
+            addQuad(asphalt, aL0, aR0, aL1, aR1, -hw / 4f, hw / 4f, v0 * 1.5f, v1 * 1.5f, up)
+            // Runoff strips both sides
+            val roL0 = posAt(s0, -hw - kw, -0.02f); val roL1 = posAt(s1, -hw - kw, -0.02f)
+            val roLO0 = posAt(s0, -hw - kw - rw, -0.10f); val roLO1 = posAt(s1, -hw - kw - rw, -0.10f)
+            addQuad(runoff, roLO0, roL0, roLO1, roL1, -rw / 4f, 0f, v0, v1, up)
+            val roR0 = posAt(s0, hw + kw, -0.02f); val roR1 = posAt(s1, hw + kw, -0.02f)
+            val roRO0 = posAt(s0, hw + kw + rw, -0.10f); val roRO1 = posAt(s1, hw + kw + rw, -0.10f)
+            addQuad(runoff, roR0, roRO0, roR1, roRO1, 0f, rw / 4f, v0, v1, up)
+            // Grass / terrain apron out to 140 m both sides
+            val gLat = hw + kw + rw + 140f
+            val gL0 = posAt(s0, -gLat, -0.30f); val gL1 = posAt(s1, -gLat, -0.30f)
+            addQuad(grass, gL0, roLO0, gL1, roLO1, -gLat / 12f, -(hw + kw + rw) / 12f, v0 * 1.5f, v1 * 1.5f, up)
+            val gR0 = posAt(s0, gLat, -0.30f); val gR1 = posAt(s1, gLat, -0.30f)
+            addQuad(grass, roRO0, gR0, roRO1, gR1, (hw + kw + rw) / 12f, gLat / 12f, v0 * 1.5f, v1 * 1.5f, up)
+            // Kerbs only where track metadata enables them.
+            val k0 = track.kerb[(j * track.n / segs) % track.n] > 0.45f
+            val k1 = track.kerb[(((j + 1) * track.n / segs) % track.n)] > 0.45f
+            if (k0 || k1) {
+                val kL0a = posAt(s0, -hw, 0.02f); val kL0b = posAt(s0, -hw - kw, 0.02f)
+                val kL1a = posAt(s1, -hw, 0.02f); val kL1b = posAt(s1, -hw - kw, 0.02f)
+                addQuad(kerb, kL0b, kL0a, kL1b, kL1a, 0f, 1f, v0 * 2f, v1 * 2f, up)
+                val kR0a = posAt(s0, hw, 0.02f); val kR0b = posAt(s0, hw + kw, 0.02f)
+                val kR1a = posAt(s1, hw, 0.02f); val kR1b = posAt(s1, hw + kw, 0.02f)
+                addQuad(kerb, kR0a, kR0b, kR1a, kR1b, 0f, 1f, v0 * 2f, v1 * 2f, up)
+            }
+            // Barrier walls at the outer edge both sides.
+            val wLat = track.barrierLat()
+            for (side in intArrayOf(-1, 1)) {
+                val lat = wLat * side
+                val w0 = posAt(s0, lat, 0f)
+                val w1 = posAt(s1, lat, 0f)
+                val t0 = posAt(s0, lat, 1.15f)
+                val t1 = posAt(s1, lat, 1.15f)
+                val nrm = if (side < 0) floatArrayOf(-w0[5], 0f, -w0[6]) else floatArrayOf(w0[5], 0f, w0[6])
+                if (side < 0) addQuad(walls, w1, w0, t1, t0, v1 * 0.7f, v0 * 0.7f, 0f, 1f, nrm)
+                else addQuad(walls, w0, w1, t0, t1, v0 * 0.7f, v1 * 0.7f, 0f, 1f, nrm)
+            }
+        }
+        val specs = listOf(
+            Triple("asphalt", asphalt, "${slug}/asphalt"),
+            Triple("kerb", kerb, "${slug}/kerb"),
+            Triple("runoff", runoff, "${slug}/runoff"),
+            Triple("grass", grass, "${slug}/grass"),
+            Triple("wall", walls, "${slug}/wall")
+        )
+        for ((_, arr, texBase) in specs) {
+            if (arr.isEmpty()) continue
+            val floats = arr.size
+            val buf = ByteBuffer.allocateDirect(floats * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            buf.put(arr.toFloatArray()); buf.flip()
+            val vbo = IntArray(1); GLES30.glGenBuffers(1, vbo, 0)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo[0])
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, floats * 4, buf, GLES30.GL_STATIC_DRAW)
+            val vao = IntArray(1); GLES30.glGenVertexArrays(1, vao, 0)
+            GLES30.glBindVertexArray(vao[0])
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo[0])
+            GLES30.glEnableVertexAttribArray(0)
+            GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 32, 0)
+            GLES30.glEnableVertexAttribArray(1)
+            GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, 32, 12)
+            GLES30.glEnableVertexAttribArray(2)
+            GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, 32, 24)
+            GLES30.glBindVertexArray(0)
+            val texName = if (slug == "desert" && texBase.endsWith("/asphalt")) "tarmac_night" else texBase.substringAfterLast("/")
+            trackLayers.add(TrackLayer(vao[0], vbo[0], floats / 8, "textures/circuits/${slug}/${texName}_albedo.png"))
         }
     }
 
-    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-        viewportW = width
-        viewportH = height
-        GLES30.glViewport(0, 0, width, height)
+    // ------------------------------------------------------------------
+    // Per-frame state interpolation and environment
+    // ------------------------------------------------------------------
+    private fun interp(field: Int): Float = controller.interp(field)
+    private fun interpCar(i: Int, field: Int): Float = controller.interpCar(i, field)
+
+    private fun syncSnapshot(dt: Float) {
+        val s = controller.currSnap
+        val totalCars = interp(Snap.TOTAL_CARS).toInt().coerceIn(1, 20)
+        for (i in 0 until 20) {
+            val active = if (i == 0) 1f else if (i < totalCars) interpCar(i, Snap.CAR_ACTIVE) else 0f
+            val rx = interpCar(i, Snap.CAR_X)
+            val ry = interpCar(i, Snap.CAR_Y)
+            val h = interpCar(i, Snap.CAR_HEADING)
+            val elev = interpCar(i, Snap.CAR_ELEV)
+            carHeading[i] = h
+            carWorld[i][0] = rx
+            carWorld[i][1] = elev + 0.0f
+            carWorld[i][2] = -ry
+            carFwd[i][0] = cos(h); carFwd[i][1] = 0f; carFwd[i][2] = -sin(h)
+            carRight[i][0] = -sin(h); carRight[i][1] = 0f; carRight[i][2] = -cos(h)
+            val sp = max(0f, interpCar(i, Snap.CAR_SPEED)) / 3.6f
+            carSpeed[i] = sp
+            wheelSpin[i] += sp / 0.36f * dt
+            if (wheelSpin[i] > 10000f) wheelSpin[i] = 0f
+            val drs = interpCar(i, Snap.CAR_DRS_STATE)
+            val target = if (drs > 1.5f) 1f else 0f
+            drsAnim[i] += (target - drsAnim[i]) * min(1f, dt * 10f)
+            if (active < 0.5f) carElev[i] = elev else carElev[i] = elev
+        }
+        val scX = s[Snap.EXTRA_SC_X]
+        val scY = s[Snap.EXTRA_SC_Y]
+        val scPrevX = controller.prevSnap[Snap.EXTRA_SC_X]
+        val scPrevY = controller.prevSnap[Snap.EXTRA_SC_Y]
+        val a = controller.alpha
+        val ix = scPrevX + (scX - scPrevX) * a
+        val iy = scPrevY + (scY - scPrevY) * a
+        var sh0 = controller.prevSnap[Snap.EXTRA_SC_HEADING]
+        var sh1 = s[Snap.EXTRA_SC_HEADING]
+        var dh = sh1 - sh0
+        while (dh > PI_F) dh -= 2f * PI_F
+        while (dh < -PI_F) dh += 2f * PI_F
+        safetyHeading = sh0 + dh * a
+        // Safety car sits on track surface at its s position.
+        val scS = s[Snap.SC_S]
+        val scLat = s[Snap.SC_LAT]
+        var sy = 0f
+        if (controller.track.n > 2) {
+            controller.track.worldAt(scS, scLat, 0f, worldTmp)
+            sy = worldTmp[7] + scLat * sin(worldTmp[8])
+        }
+        safetyWorld[0] = ix
+        safetyWorld[1] = sy
+        safetyWorld[2] = -iy
+        safetyActive = s[Snap.EXTRA_SC_ACTIVE] > 0.5f && s[Snap.SC_ACTIVE] > 0.5f
+    }
+
+    private fun normalize3(a: FloatArray) {
+        val l = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+        if (l > 1e-5f) { a[0] /= l; a[1] /= l; a[2] /= l }
+    }
+
+    private fun setupEnvironment() {
+        val track = controller.track
+        val s = controller.currSnap
+        val rain = interp(Snap.WEATHER_RAIN).coerceIn(0f, 1f)
+        var night = 0f
+        when (track.timeOfDay) {
+            0 -> { // parkland day
+                sunDir = floatArrayOf(0.45f, 0.82f, 0.35f)
+                sunColor = floatArrayOf(1.15f, 1.08f, 0.95f)
+                ambient = floatArrayOf(0.30f, 0.36f, 0.44f)
+                skyTop = floatArrayOf(0.10f, 0.36f, 0.78f)
+                skyHorizon = floatArrayOf(0.64f, 0.80f, 0.95f)
+                fogColor = floatArrayOf(0.62f, 0.75f, 0.88f)
+                fogDensity = 0.0024f
+            }
+            1 -> { // figure8 morning
+                sunDir = floatArrayOf(-0.55f, 0.66f, 0.45f)
+                sunColor = floatArrayOf(1.2f, 1.02f, 0.80f)
+                ambient = floatArrayOf(0.32f, 0.34f, 0.40f)
+                skyTop = floatArrayOf(0.20f, 0.42f, 0.76f)
+                skyHorizon = floatArrayOf(0.90f, 0.82f, 0.70f)
+                fogColor = floatArrayOf(0.80f, 0.78f, 0.72f)
+                fogDensity = 0.0028f
+            }
+            2 -> { // mountain overcast
+                sunDir = floatArrayOf(0.25f, 0.88f, -0.30f)
+                sunColor = floatArrayOf(0.62f, 0.68f, 0.78f)
+                ambient = floatArrayOf(0.30f, 0.34f, 0.42f)
+                skyTop = floatArrayOf(0.34f, 0.40f, 0.50f)
+                skyHorizon = floatArrayOf(0.66f, 0.70f, 0.76f)
+                fogColor = floatArrayOf(0.62f, 0.66f, 0.72f)
+                fogDensity = 0.0045f
+            }
+            3 -> { // harbor afternoon
+                sunDir = floatArrayOf(0.60f, 0.72f, 0.25f)
+                sunColor = floatArrayOf(1.12f, 1.04f, 0.92f)
+                ambient = floatArrayOf(0.32f, 0.38f, 0.46f)
+                skyTop = floatArrayOf(0.14f, 0.40f, 0.78f)
+                skyHorizon = floatArrayOf(0.70f, 0.82f, 0.92f)
+                fogColor = floatArrayOf(0.66f, 0.76f, 0.86f)
+                fogDensity = 0.0026f
+            }
+            4 -> { // desert night
+                night = 1f
+                sunDir = floatArrayOf(-0.25f, 0.70f, 0.40f)
+                sunColor = floatArrayOf(0.16f, 0.20f, 0.34f)
+                ambient = floatArrayOf(0.045f, 0.055f, 0.095f)
+                skyTop = floatArrayOf(0.012f, 0.016f, 0.045f)
+                skyHorizon = floatArrayOf(0.055f, 0.065f, 0.115f)
+                fogColor = floatArrayOf(0.035f, 0.04f, 0.075f)
+                fogDensity = 0.0030f
+            }
+            else -> { // coastal sunset
+                sunDir = floatArrayOf(-0.85f, 0.22f, 0.35f)
+                sunColor = floatArrayOf(1.35f, 0.72f, 0.38f)
+                ambient = floatArrayOf(0.30f, 0.26f, 0.34f)
+                skyTop = floatArrayOf(0.18f, 0.24f, 0.56f)
+                skyHorizon = floatArrayOf(0.98f, 0.55f, 0.28f)
+                fogColor = floatArrayOf(0.78f, 0.48f, 0.36f)
+                fogDensity = 0.0034f
+            }
+        }
+        nightAmount = night
+        if (rain > 0.02f) {
+            val grey = 0.55f + 0.25f * (1f - rain)
+            skyTop = floatArrayOf(skyTop[0] * 0.6f + 0.12f, skyTop[1] * 0.6f + 0.14f, skyTop[2] * 0.6f + 0.17f)
+            skyHorizon = floatArrayOf(grey * 0.78f, grey * 0.82f, grey * 0.88f)
+            fogColor = floatArrayOf(fogColor[0] * 0.72f + 0.10f, fogColor[1] * 0.72f + 0.11f, fogColor[2] * 0.72f + 0.13f)
+            sunColor = floatArrayOf(sunColor[0] * (0.45f + 0.4f * (1f - rain)), sunColor[1] * (0.45f + 0.4f * (1f - rain)), sunColor[2] * (0.5f + 0.4f * (1f - rain)))
+            ambient = floatArrayOf(ambient[0] * 1.08f, ambient[1] * 1.08f, ambient[2] * 1.12f)
+            fogDensity *= 1f + rain * 1.4f
+            nightAmount = night * (1f - rain * 0.35f)
+        }
+        normalize3(sunDir)
+
+        // Point lights
+        numPointLights = 0
+        val slug = circuitSlug()
+        if (slug == "desert" && night > 0.5f) {
+            val fracs = floatArrayOf(0.10f, 0.30f, 0.52f, 0.74f, 0.92f)
+            for (f in fracs) {
+                track.worldAt(f * track.totalLen, 0f, 0f, worldTmp)
+                val elev = worldTmp[7]
+                addPointLight(worldTmp[0], elev + 12.4f, worldTmp[2], 58f, 1.75f, 1.55f, 1.25f)
+            }
+        }
+        if (slug == "harbor") {
+            for (f in floatArrayOf(0.575f, 0.605f, 0.635f, 0.665f)) {
+                track.worldAt(f * track.totalLen, 0f, 0f, worldTmp)
+                addPointLight(worldTmp[0], worldTmp[7] + 5.0f, worldTmp[2], 27f, 1.35f, 0.92f, 0.52f)
+            }
+        }
+        if (slug == "sunset" || slug == "parkland" || slug == "figure8" || slug == "mountain") {
+            // Pit building glow in low light.
+        }
+        // Player headlight in tunnel/night/rain.
+        val inTunnel = slug == "harbor"
+        val headlightOn = (inTunnel || night > 0.5f || rain > 0.25f)
+        if (headlightOn && numPointLights < MAX_POINT_LIGHTS) {
+            val hx = carWorld[0][0] + carFwd[0][0] * 2.2f
+            val hy = carWorld[0][1] + 0.85f
+            val hz = carWorld[0][2] + carFwd[0][2] * 2.2f
+            addPointLight(hx, hy, hz, 34f, 1.7f, 1.65f, 1.5f)
+        }
+        // Brighten ambient slightly for harbor tunnel zone is handled by lamps + headlight.
+    }
+
+    private fun addPointLight(x: Float, y: Float, z: Float, range: Float, r: Float, g: Float, b: Float) {
+        if (numPointLights >= MAX_POINT_LIGHTS) return
+        val i = numPointLights
+        pointLights[i * 4 + 0] = x
+        pointLights[i * 4 + 1] = y
+        pointLights[i * 4 + 2] = z
+        pointLights[i * 4 + 3] = range
+        pointLightColors[i * 3 + 0] = r
+        pointLightColors[i * 3 + 1] = g
+        pointLightColors[i * 3 + 2] = b
+        numPointLights++
+    }
+
+    // ------------------------------------------------------------------
+    // Matrix helpers
+    // ------------------------------------------------------------------
+    private fun setBasis(dst: FloatArray, xAxis: FloatArray, yAxis: FloatArray, zAxis: FloatArray, pos: FloatArray) {
+        Matrix.setIdentityM(dst, 0)
+        dst[0] = xAxis[0]; dst[1] = xAxis[1]; dst[2] = xAxis[2]; dst[3] = 0f
+        dst[4] = yAxis[0]; dst[5] = yAxis[1]; dst[6] = yAxis[2]; dst[7] = 0f
+        dst[8] = zAxis[0]; dst[9] = zAxis[1]; dst[10] = zAxis[2]; dst[11] = 0f
+        dst[12] = pos[0]; dst[13] = pos[1]; dst[14] = pos[2]; dst[15] = 1f
+    }
+
+    private fun quatToMatrix(qx: Float, qy: Float, qz: Float, qw: Float, dst: FloatArray) {
+        val xx = qx * qx; val yy = qy * qy; val zz = qz * qz
+        val xy = qx * qy; val xz = qx * qz; val yz = qy * qz
+        val wx = qw * qx; val wy = qw * qy; val wz = qw * qz
+        Matrix.setIdentityM(dst, 0)
+        dst[0] = 1f - 2f * (yy + zz); dst[1] = 2f * (xy + wz); dst[2] = 2f * (xz - wy)
+        dst[4] = 2f * (xy - wz); dst[5] = 1f - 2f * (xx + zz); dst[6] = 2f * (yz + wx)
+        dst[8] = 2f * (xz + wy); dst[9] = 2f * (yz - wx); dst[10] = 1f - 2f * (xx + yy)
+    }
+
+    private fun buildCarBase(i: Int, out: FloatArray) {
+        val up = floatArrayOf(0f, 1f, 0f)
+        setBasis(out, carRight[i], up, carFwd[i], carWorld[i])
+    }
+
+    private fun buildHeadingBase(pos: FloatArray, heading: Float, out: FloatArray) {
+        val fwd = floatArrayOf(cos(heading), 0f, -sin(heading))
+        val right = floatArrayOf(-sin(heading), 0f, -cos(heading))
+        setBasis(out, right, floatArrayOf(0f, 1f, 0f), fwd, pos)
+    }
+
+    private fun buildPropPlacement(track: TrackData, sFrac: Float, lat: Float, scale: Float, out: FloatArray) {
+        track.worldAt(sFrac * track.totalLen, lat, 0f, worldTmp)
+        val pos = floatArrayOf(worldTmp[0], worldTmp[7] + lat * sin(worldTmp[8]), worldTmp[2])
+        val right = floatArrayOf(worldTmp[5], 0f, worldTmp[6])
+        val fwd = floatArrayOf(worldTmp[3], 0f, worldTmp[4])
+        setBasis(out, right, floatArrayOf(0f, 1f, 0f), fwd, pos)
+        if (scale != 1f) {
+            Matrix.scaleM(out, 0, scale, scale, scale)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Drawing
+    // ------------------------------------------------------------------
+    private fun setPbrGlobals(prog: Int, viewProjM: FloatArray, camPosArr: FloatArray) {
+        GLES30.glUseProgram(prog)
+        GLES30.glUniformMatrix4fv(u(uPbr, "uViewProj"), 1, false, viewProjM, 0)
+        GLES30.glUniformMatrix4fv(u(uPbr, "uLightSpace"), 1, false, lightSpace, 0)
+        GLES30.glUniform3f(u(uPbr, "uCamPos"), camPosArr[0], camPosArr[1], camPosArr[2])
+        GLES30.glUniform3f(u(uPbr, "uSunDir"), sunDir[0], sunDir[1], sunDir[2])
+        GLES30.glUniform3f(u(uPbr, "uSunColor"), sunColor[0], sunColor[1], sunColor[2])
+        GLES30.glUniform3f(u(uPbr, "uAmbient"), ambient[0], ambient[1], ambient[2])
+        GLES30.glUniform3f(u(uPbr, "uFogColor"), fogColor[0], fogColor[1], fogColor[2])
+        GLES30.glUniform1f(u(uPbr, "uWetness"), interp(Snap.TRACK_WETNESS).coerceIn(0f, 1f))
+        GLES30.glUniform1f(u(uPbr, "uRain"), interp(Snap.WEATHER_RAIN).coerceIn(0f, 1f))
+        GLES30.glUniform1f(u(uPbr, "uFogDensity"), fogDensity)
+        GLES30.glUniform1f(u(uPbr, "uNight"), nightAmount)
+        GLES30.glUniform1f(u(uPbr, "uShadowStrength"), if (nightAmount > 0.6f) 0.45f else 0.92f)
+        GLES30.glUniform1f(u(uPbr, "uKeel"), 0f)
+        val headlight = if (circuitSlug() == "harbor" || nightAmount > 0.5f || interp(Snap.WEATHER_RAIN) > 0.25f) 1f else 0f
+        GLES30.glUniform1f(u(uPbr, "uHeadlight"), headlight)
+        GLES30.glUniform3f(u(uPbr, "uPlayerPos"), carWorld[0][0], carWorld[0][1], carWorld[0][2])
+        GLES30.glUniform3f(u(uPbr, "uPlayerFwd"), carFwd[0][0], carFwd[0][1], carFwd[0][2])
+        GLES30.glUniform1i(u(uPbr, "uNumLights"), numPointLights)
+        if (numPointLights > 0) {
+            GLES30.glUniform4fv(u(uPbr, "uLights[0]"), numPointLights, pointLights, 0)
+            GLES30.glUniform3fv(u(uPbr, "uLightColor[0]"), numPointLights, pointLightColors, 0)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0); GLES30.glUniform1i(u(uPbr, "uAlbedoTex"), 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glUniform1i(u(uPbr, "uNormalTex"), 1)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glUniform1i(u(uPbr, "uRoughTex"), 2)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3); GLES30.glUniform1i(u(uPbr, "uShadowMap"), 3)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    }
+
+    private fun bindShadowUniform(prog: Int, map: HashMap<String, Int>) {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        GLES30.glUniform1i(u(map, "uShadowMap"), 3)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    }
+
+    private fun drawSky() {
+        GLES30.glUseProgram(skyProg)
+        GLES30.glDepthMask(false)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glUniformMatrix4fv(u(uSky, "uInvViewProj"), 1, false, invViewProj, 0)
+        GLES30.glUniform3f(u(uSky, "uCamPos"), camPos[0], camPos[1], camPos[2])
+        GLES30.glUniform3f(u(uSky, "uSunDir"), sunDir[0], sunDir[1], sunDir[2])
+        GLES30.glUniform3f(u(uSky, "uSunColor"), sunColor[0], sunColor[1], sunColor[2])
+        GLES30.glUniform3f(u(uSky, "uSkyTop"), skyTop[0], skyTop[1], skyTop[2])
+        GLES30.glUniform3f(u(uSky, "uSkyHorizon"), skyHorizon[0], skyHorizon[1], skyHorizon[2])
+        GLES30.glUniform3f(u(uSky, "uFogColor"), fogColor[0], fogColor[1], fogColor[2])
+        GLES30.glUniform1f(u(uSky, "uNight"), nightAmount)
+        GLES30.glUniform1f(u(uSky, "uRain"), interp(Snap.WEATHER_RAIN).coerceIn(0f, 1f))
+        GLES30.glBindVertexArray(emptyVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        GLES30.glBindVertexArray(0)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthMask(true)
+    }
+
+    private fun drawTrack() {
+        if (trackLayers.isEmpty()) return
+        val prog = pbrProg
+        val slug = circuitSlug()
+        val wet = interp(Snap.TRACK_WETNESS).coerceIn(0f, 1f)
+        val nightTarmac = slug == "desert" && nightAmount > 0.5f
+        for (layer in trackLayers) {
+            val layerName = layer.texName.substringAfterLast("/").removeSuffix("_albedo.png")
+            var albedoPath = layer.texName
+            if (nightTarmac && layerName == "asphalt") {
+                albedoPath = "textures/circuits/$slug/tarmac_night_albedo.png"
+            }
+            val base = albedoPath.removeSuffix("_albedo.png")
+            val albedo = getTexture(albedoPath)
+            val normal = try { getTexture(base + "_normal.png") } catch (e: Throwable) { 0 }
+            val rough = getTexture(base + "_roughness.png")
+            val wetMask = try { getTexture("textures/circuits/$slug/wet_mask.png") } catch (e: Throwable) { 0 }
+            if (albedo == 0) continue
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, albedo)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (normal != 0) normal else rough)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rough)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glUniform1i(u(uPbr, "uTexMode"), if (normal != 0) 1 else 2)
+            GLES30.glUniform3f(u(uPbr, "uBaseColor"), 1f, 1f, 1f)
+            GLES30.glUniform3f(u(uPbr, "uEmissive"), 0f, 0f, 0f)
+            GLES30.glUniform1f(u(uPbr, "uAlpha"), 1f)
+            val isGrass = layerName == "grass"
+            GLES30.glUniform1f(u(uPbr, "uMetallic"), if (layerName == "wall") 0.15f else 0.0f)
+            GLES30.glUniform1f(u(uPbr, "uRoughness"), when (layerName) {
+                "asphalt" -> 0.90f
+                "kerb" -> 0.72f
+                "wall" -> 0.65f
+                "grass" -> 0.96f
+                else -> 0.86f
+            })
+            if (isGrass) {
+                // Grass does not get glossy from rain.
+                GLES30.glUniform1f(u(uPbr, "uWetness"), wet * 0.15f)
+            } else {
+                GLES30.glUniform1f(u(uPbr, "uWetness"), wet)
+            }
+            val identity = FloatArray(16); Matrix.setIdentityM(identity, 0)
+            GLES30.glUniformMatrix4fv(u(uPbr, "uModel"), 1, false, identity, 0)
+            GLES30.glBindVertexArray(layer.vao)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, layer.vertexCount)
+            GLES30.glBindVertexArray(0)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+    }
+
+    private fun drawProps(progIsDepth: Boolean) {
+        val model = propsModel ?: return
+        val track = controller.track
+        val startLights = interp(Snap.START_LIGHTS).toInt()
+        for (node in model.nodes) {
+            if (node.mesh < 0 || node.mesh >= model.meshes.size) continue
+            val prims = model.meshes[node.mesh]
+            if (prims.isEmpty()) continue
+            val isLightNode = node.kind == "start_light"
+            buildPropPlacement(track, node.sFrac, node.lat, node.scale, propPlace)
+            run {
+                val dxp = propPlace[12] - camPos[0]
+                val dzp = propPlace[14] - camPos[2]
+                val d2 = dxp * dxp + dzp * dzp
+                if (progIsDepth && d2 > 140f * 140f) continue
+                if (!progIsDepth && d2 > 460f * 460f) continue
+            }
+            // local node transform
+            Matrix.setIdentityM(tmpA, 0)
+            Matrix.rotateM(tmpA, 0, 0f, 1f, 0f, 0f)
+            val quat = FloatArray(16); quatToMatrix(node.rx, node.ry, node.rz, node.rw, quat)
+            Matrix.translateM(quat, 0, node.tx, node.ty, node.tz)
+            Matrix.multiplyMM(tmpM, 0, propPlace, 0, quat, 0)
+            if (progIsDepth) {
+                GLES30.glUniformMatrix4fv(u(uDepth, "uModel"), 1, false, tmpM, 0)
+                for (prim in prims) {
+                    GLES30.glBindVertexArray(prim.vao)
+                    GLES30.glDrawElements(GLES30.GL_TRIANGLES, prim.indexCount, prim.indexType, 0)
+                }
+                continue
+            }
+            GLES30.glUniformMatrix4fv(u(uPbr, "uModel"), 1, false, tmpM, 0)
+            GLES30.glUniform1i(u(uPbr, "uTexMode"), 0)
+            GLES30.glUniform1f(u(uPbr, "uAlpha"), 1f)
+            for (prim in prims) {
+                val mat = model.materials.getOrNull(prim.material) ?: continue
+                var br = mat.baseColor[0]; var bg = mat.baseColor[1]; var bb = mat.baseColor[2]
+                var er = mat.emissive[0]; var eg = mat.emissive[1]; var eb = mat.emissive[2]
+                var rough = mat.roughness
+                var metal = mat.metallic
+                when (mat.name) {
+                    "start_light" -> {
+                        if (isLightNode && node.lightIndex < startLights && startLights in 1..5) {
+                            er = 3.2f; eg = 0.08f; eb = 0.05f
+                            br = 1f; bg = 0.08f; bb = 0.05f
+                        } else {
+                            er = 0.02f; eg = 0.005f; eb = 0.005f
+                            br = 0.12f; bg = 0.03f; bb = 0.03f
+                        }
+                    }
+                    "floodlight_lamp" -> {
+                        if (nightAmount > 0.4f) { er = 4.2f; eg = 3.8f; eb = 3.1f } else { er = 0.5f; eg = 0.48f; eb = 0.4f }
+                    }
+                    "tunnel_lamp" -> { er = 2.4f; eg = 1.7f; eb = 0.9f }
+                    "prop_water" -> { rough = 0.08f; metal = 0.45f }
+                }
+                GLES30.glUniform3f(u(uPbr, "uBaseColor"), br, bg, bb)
+                GLES30.glUniform3f(u(uPbr, "uEmissive"), er, eg, eb)
+                GLES30.glUniform1f(u(uPbr, "uMetallic"), metal)
+                GLES30.glUniform1f(u(uPbr, "uRoughness"), rough)
+                GLES30.glUniform1f(u(uPbr, "uWetness"), 0f)
+                GLES30.glBindVertexArray(prim.vao)
+                GLES30.glDrawElements(GLES30.GL_TRIANGLES, prim.indexCount, prim.indexType, 0)
+            }
+        }
+    }
+
+    private val compoundColors = arrayOf(
+        floatArrayOf(0.78f, 0.10f, 0.10f),
+        floatArrayOf(0.86f, 0.70f, 0.10f),
+        floatArrayOf(0.86f, 0.86f, 0.88f),
+        floatArrayOf(0.10f, 0.66f, 0.24f),
+        floatArrayOf(0.10f, 0.36f, 0.82f)
+    )
+
+    private fun drawCars(depthOnly: Boolean) {
+        val totalCars = interp(Snap.TOTAL_CARS).toInt().coerceIn(1, 20)
+        val f1 = f1Model
+        if (f1 != null) {
+            for (i in 0 until totalCars) {
+                val retired = if (i == 0) interp(Snap.RETIRED) else interpCar(i, Snap.CAR_RETIRED)
+                if (retired > 0.5f) continue
+                if (i > 0 && interpCar(i, Snap.CAR_ACTIVE) < 0.5f) continue
+                val cdx = carWorld[i][0] - camPos[0]
+                val cdz = carWorld[i][2] - camPos[2]
+                val cd2 = cdx * cdx + cdz * cdz
+                if (depthOnly && cd2 > 95f * 95f) continue
+                if (!depthOnly && cd2 > 330f * 330f) continue
+                buildCarBase(i, tmpM)
+                drawCarModel(f1, tmpM, i, depthOnly)
+            }
+        }
+        // Time-trial ghost car
+        if (!depthOnly && interp(Snap.SESSION_MODE).toInt() == Snap.SESSION_TIME_TRIAL && interp(Snap.EXTRA_GHOST_ACTIVE) > 0.5f) {
+            val gx = interp(Snap.EXTRA_GHOST_X)
+            val gy = interp(Snap.EXTRA_GHOST_Y)
+            val gh = interp(Snap.EXTRA_GHOST_HEADING)
+            var elev = 0f
+            if (controller.track.n > 2) {
+                controller.track.worldAt(0f, 0f, 0f, worldTmp)
+                elev = 0f
+            }
+            val pos = floatArrayOf(gx, carWorld[0][1] * 0.0f + 0.0f + elev, -gy)
+            // Use interpolated elevation from ghost position via track lookup.
+            pos[1] = ghostElevation(gx, gy)
+            buildHeadingBase(pos, gh, tmpB)
+            f1Model?.let { drawCarModel(it, tmpB, 0, false, ghost = true) }
+        }
+        // Safety car
+        if (safetyActive && !depthOnly) {
+            val sc = safetyModel
+            if (sc != null) {
+                buildHeadingBase(safetyWorld, safetyHeading, tmpM)
+                drawSafetyModel(sc, tmpM)
+            }
+        } else if (safetyActive && depthOnly) {
+            val sc = safetyModel
+            if (sc != null) {
+                buildHeadingBase(safetyWorld, safetyHeading, tmpM)
+                drawSafetyModelDepth(sc, tmpM)
+            }
+        }
+    }
+
+    private fun ghostElevation(rx: Float, ry: Float): Float {
+        val track = controller.track
+        if (track.n < 3) return 0f
+        // Nearest sample search (coarse) for terrain height.
+        var best = 1e18f
+        var bestI = 0
+        val step = max(1, track.n / 128)
+        var i = 0
+        while (i < track.n) {
+            val dx = track.px[i] - rx
+            val dy = track.py[i] - ry
+            val d = dx * dx + dy * dy
+            if (d < best) { best = d; bestI = i }
+            i += step
+        }
+        return track.elev[bestI]
+    }
+
+    private fun drawCarModel(model: GlModel, base: FloatArray, carIdx: Int, depthOnly: Boolean, ghost: Boolean = false) {
+        val isPlayer = carIdx == 0
+        val team = if (ghost) 0 else interpCar(carIdx, Snap.CAR_TEAM).toInt().coerceIn(0, 9)
+        val compound = if (isPlayer && !ghost) interp(Snap.COMPOUND).toInt() else interpCar(carIdx, Snap.COMPOUND).toInt()
+        val steer = if (isPlayer && !ghost) interp(Snap.STEER) else 0f
+        val brake = if (isPlayer && !ghost) interp(Snap.BRAKE) else 0f
+        val dmgSeverity = if (isPlayer && !ghost) 0f else interpCar(carIdx, Snap.CAR_DAMAGE)
+        val wingL = if (isPlayer && !ghost) interp(Snap.WING_LEFT) else min(1f, dmgSeverity * 0.55f)
+        val wingR = if (isPlayer && !ghost) interp(Snap.WING_RIGHT) else min(1f, dmgSeverity * 0.55f)
+        val wet = interp(Snap.TRACK_WETNESS)
+        val drsOpen = if (ghost) 0f else drsAnim[carIdx]
+        val spinDeg = Math.toDegrees((wheelSpin[carIdx] % (2f * PI_F * 100f)).toDouble()).toFloat()
+        val rad2deg = 180f / PI_F
+        val livery = if (!depthOnly) getTexture("textures/teams/livery_${team % 10}.png") else 0
+
+        for (node in model.nodes) {
+            if (node.mesh < 0 || node.mesh >= model.meshes.size) continue
+            val prims = model.meshes[node.mesh]
+            if (prims.isEmpty()) continue
+            val role = node.role
+            // Build local transform
+            when (role) {
+                "front_wing_damage" -> {
+                    val dmg = if (node.side == "left") wingL else wingR
+                    if (dmg > 0.80f) continue
+                    Matrix.setIdentityM(tmpA, 0)
+                    if (dmg > 0.01f) {
+                        Matrix.translateM(tmpA, 0, 0f, -0.10f * dmg, 0.05f * dmg)
+                        val ang = (if (node.side == "left") 1f else -1f) * dmg * 28f
+                        Matrix.rotateM(tmpA, 0, ang, 0f, 0f, 1f)
+                        Matrix.rotateM(tmpA, 0, dmg * 10f, 1f, 0f, 0f)
+                    }
+                    val q = FloatArray(16); quatToMatrix(node.rx, node.ry, node.rz, node.rw, q)
+                    Matrix.translateM(q, 0, node.tx, node.ty, node.tz)
+                    Matrix.multiplyMM(localM, 0, tmpA, 0, q, 0)
+                }
+                "wheel" -> {
+                    val front = node.name.endsWith("fl") || node.name.endsWith("fr")
+                    Matrix.setIdentityM(localM, 0)
+                    Matrix.translateM(localM, 0, node.tx, node.ty, node.tz)
+                    if (front) Matrix.rotateM(localM, 0, steer * 26f, 0f, 1f, 0f)
+                    Matrix.rotateM(localM, 0, spinDeg, 1f, 0f, 0f)
+                }
+                "drs_flap" -> {
+                    Matrix.setIdentityM(localM, 0)
+                    Matrix.translateM(localM, 0, node.tx, node.ty, node.tz)
+                    Matrix.rotateM(localM, 0, -drsOpen * 52f, 1f, 0f, 0f)
+                }
+                "steering_wheel" -> {
+                    Matrix.setIdentityM(localM, 0)
+                    Matrix.translateM(localM, 0, 0f, 0.62f, 0.12f)
+                    Matrix.rotateM(localM, 0, -steer * 120f, 0f, 0f, 1f)
+                    Matrix.translateM(localM, 0, 0f, -0.62f, -0.12f)
+                    val q = FloatArray(16); quatToMatrix(node.rx, node.ry, node.rz, node.rw, q)
+                    Matrix.translateM(q, 0, node.tx, node.ty, node.tz)
+                    Matrix.multiplyMM(localM, 0, localM, 0, q, 0)
+                }
+                "floor_damage" -> {
+                    Matrix.setIdentityM(localM, 0)
+                    if (isPlayer && !ghost) {
+                        val fd = interp(Snap.FLOOR_DAMAGE)
+                        Matrix.translateM(localM, 0, 0f, -0.04f * fd, 0f)
+                    }
+                    val q = FloatArray(16); quatToMatrix(node.rx, node.ry, node.rz, node.rw, q)
+                    Matrix.translateM(q, 0, node.tx, node.ty, node.tz)
+                    Matrix.multiplyMM(localM, 0, localM, 0, q, 0)
+                }
+                else -> {
+                    val q = FloatArray(16); quatToMatrix(node.rx, node.ry, node.rz, node.rw, q)
+                    Matrix.translateM(q, 0, node.tx, node.ty, node.tz)
+                    System.arraycopy(q, 0, localM, 0, 16)
+                }
+            }
+            Matrix.multiplyMM(nodeM, 0, base, 0, localM, 0)
+            if (depthOnly) {
+                GLES30.glUniformMatrix4fv(u(uDepth, "uModel"), 1, false, nodeM, 0)
+                for (prim in prims) {
+                    GLES30.glBindVertexArray(prim.vao)
+                    GLES30.glDrawElements(GLES30.GL_TRIANGLES, prim.indexCount, prim.indexType, 0)
+                }
+                continue
+            }
+            if (ghost) GLES30.glDepthMask(false)
+            GLES30.glUniformMatrix4fv(u(uPbr, "uModel"), 1, false, nodeM, 0)
+            GLES30.glUniform1f(u(uPbr, "uAlpha"), if (ghost) 0.34f else 1f)
+            for (prim in prims) {
+                val mat = model.materials.getOrNull(prim.material) ?: continue
+                var br = mat.baseColor[0]; var bg = mat.baseColor[1]; var bb = mat.baseColor[2]
+                var er = mat.emissive[0] * 0.35f; var eg = mat.emissive[1] * 0.35f; var eb = mat.emissive[2] * 0.35f
+                var rough = mat.roughness
+                var metal = mat.metallic
+                var texMode = 0
+                var texId = 0
+                when (mat.name) {
+                    "livery" -> {
+                        if (livery != 0) { texMode = 2; texId = livery }
+                        br = 1f; bg = 1f; bb = 1f
+                        metal = 0.38f; rough = 0.24f
+                    }
+                    "tyre_compound" -> {
+                        val c = compoundColors[compound.coerceIn(0, 4)]
+                        br = 0.045f + c[0] * 0.28f
+                        bg = 0.045f + c[1] * 0.28f
+                        bb = 0.045f + c[2] * 0.28f
+                        rough = 0.86f; metal = 0.0f
+                    }
+                    "rain_light" -> {
+                        val lit = wet > 0.08f || brake > 0.35f || nightAmount > 0.5f || isPlayer && interp(Snap.WEATHER_RAIN) > 0.05f
+                        if (lit) { er = 3.4f; eg = 0.12f; eb = 0.08f } else { er = 0.18f; eg = 0.01f; eb = 0.01f }
+                    }
+                    "helmet_shell" -> {
+                        val tc = GameController.TEAM_COLORS[team % 10]
+                        br = ((tc shr 16) and 0xFF) / 255f * 0.6f + 0.3f
+                        bg = ((tc shr 8) and 0xFF) / 255f * 0.6f + 0.3f
+                        bb = (tc and 0xFF) / 255f * 0.6f + 0.3f
+                    }
+                    "tyre" -> { /* safety car tyre */ }
+                }
+                if (mat.name == "livery" && texMode == 2) {
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+                }
+                GLES30.glUniform1i(u(uPbr, "uTexMode"), texMode)
+                GLES30.glUniform3f(u(uPbr, "uBaseColor"), br, bg, bb)
+                GLES30.glUniform3f(u(uPbr, "uEmissive"), er, eg, eb)
+                GLES30.glUniform1f(u(uPbr, "uMetallic"), metal)
+                GLES30.glUniform1f(u(uPbr, "uRoughness"), rough)
+                GLES30.glUniform1f(u(uPbr, "uWetness"), wet * 0.55f)
+                GLES30.glBindVertexArray(prim.vao)
+                GLES30.glDrawElements(GLES30.GL_TRIANGLES, prim.indexCount, prim.indexType, 0)
+            }
+            if (ghost) GLES30.glDepthMask(true)
+        }
+    }
+
+    private fun drawSafetyModel(model: GlModel, base: FloatArray) {
+        val spinDeg = Math.toDegrees((wheelSpin[0] * 0.85f % (2f * PI_F * 100f)).toDouble()).toFloat()
+        val pulse = 0.65f + 0.35f * sin(timeSec * 9f)
+        for (node in model.nodes) {
+            if (node.mesh < 0 || node.mesh >= model.meshes.size) continue
+            val prims = model.meshes[node.mesh]
+            if (prims.isEmpty()) continue
+            Matrix.setIdentityM(localM, 0)
+            if (node.role == "wheel") {
+                Matrix.translateM(localM, 0, node.tx, node.ty, node.tz)
+                Matrix.rotateM(localM, 0, spinDeg, 1f, 0f, 0f)
+            } else {
+                Matrix.translateM(localM, 0, node.tx, node.ty, node.tz)
+            }
+            Matrix.multiplyMM(nodeM, 0, base, 0, localM, 0)
+            GLES30.glUniformMatrix4fv(u(uPbr, "uModel"), 1, false, nodeM, 0)
+            GLES30.glUniform1f(u(uPbr, "uAlpha"), 1f)
+            GLES30.glUniform1i(u(uPbr, "uTexMode"), 0)
+            for (prim in prims) {
+                val mat = model.materials.getOrNull(prim.material) ?: continue
+                var er = mat.emissive[0]; var eg = mat.emissive[1]; var eb = mat.emissive[2]
+                when (mat.name) {
+                    "amber_lightbar" -> { er = 3.0f * pulse; eg = 1.55f * pulse; eb = 0.08f }
+                    "headlight" -> { er = if (nightAmount > 0.4f) 3.2f else 0.6f; eg = if (nightAmount > 0.4f) 3.0f else 0.6f; eb = if (nightAmount > 0.4f) 2.7f else 0.65f }
+                    "taillight" -> { er = 2.6f; eg = 0.10f; eb = 0.08f }
+                }
+                GLES30.glUniform3f(u(uPbr, "uBaseColor"), mat.baseColor[0], mat.baseColor[1], mat.baseColor[2])
+                GLES30.glUniform3f(u(uPbr, "uEmissive"), er, eg, eb)
+                GLES30.glUniform1f(u(uPbr, "uMetallic"), mat.metallic)
+                GLES30.glUniform1f(u(uPbr, "uRoughness"), mat.roughness)
+                GLES30.glUniform1f(u(uPbr, "uWetness"), interp(Snap.TRACK_WETNESS) * 0.5f)
+                GLES30.glBindVertexArray(prim.vao)
+                GLES30.glDrawElements(GLES30.GL_TRIANGLES, prim.indexCount, prim.indexType, 0)
+            }
+        }
+    }
+
+    private fun drawSafetyModelDepth(model: GlModel, base: FloatArray) {
+        for (node in model.nodes) {
+            if (node.mesh < 0 || node.mesh >= model.meshes.size) continue
+            val prims = model.meshes[node.mesh]
+            Matrix.setIdentityM(localM, 0)
+            Matrix.translateM(localM, 0, node.tx, node.ty, node.tz)
+            Matrix.multiplyMM(nodeM, 0, base, 0, localM, 0)
+            GLES30.glUniformMatrix4fv(u(uDepth, "uModel"), 1, false, nodeM, 0)
+            for (prim in prims) {
+                GLES30.glBindVertexArray(prim.vao)
+                GLES30.glDrawElements(GLES30.GL_TRIANGLES, prim.indexCount, prim.indexType, 0)
+            }
+        }
+    }
+
+    // Extra scratch matrices kept as fields to avoid per-node allocation in draw calls.
+    private val localM = FloatArray(16)
+    private val nodeM = FloatArray(16)
+
+    // ------------------------------------------------------------------
+    // Camera
+    // ------------------------------------------------------------------
+    private var currentFov = 62f
+
+    private fun updateCamera(dt: Float) {
+        val car = carWorld[0]
+        val fwd = carFwd[0]
+        val speed = interp(Snap.SPEED_KMH)
+        val showroom = controller.screen != UiScreen.RACE
+        var fov = 62f
+        if (showroom) {
+            val ang = timeSec * 0.32f + 0.8f
+            val radius = 7.6f
+            val desiredX = car[0] + cos(ang) * radius
+            val desiredZ = car[2] + sin(ang) * radius
+            val desiredY = car[1] + 2.35f + 0.35f * sin(timeSec * 0.5f)
+            if (!camInit) {
+                camPos[0] = desiredX; camPos[1] = desiredY; camPos[2] = desiredZ
+                camTarget[0] = car[0]; camTarget[1] = car[1] + 0.55f; camTarget[2] = car[2]
+                camInit = true
+            } else {
+                val k = 1f - exp(-dt * 3.5f)
+                camPos[0] += (desiredX - camPos[0]) * k
+                camPos[1] += (desiredY - camPos[1]) * k
+                camPos[2] += (desiredZ - camPos[2]) * k
+                camTarget[0] = car[0]; camTarget[1] = car[1] + 0.55f; camTarget[2] = car[2]
+            }
+            camUp[0] = 0f; camUp[1] = 1f; camUp[2] = 0f
+            fov = 44f
+        } else when (cameraMode) {
+            0 -> { // Horizon-locked chase camera
+                val back = 8.3f + speed * 0.0035f
+                val height = 3.15f + speed * 0.0012f
+                val dx = car[0] - fwd[0] * back
+                val dy = car[1] + height
+                val dz = car[2] - fwd[2] * back
+                fov = (60f + speed * 0.085f).coerceIn(60f, 72f)
+                if (!camInit) {
+                    camPos[0] = dx; camPos[1] = dy; camPos[2] = dz
+                    camTarget[0] = car[0] + fwd[0] * 6f
+                    camTarget[1] = car[1] + 0.95f
+                    camTarget[2] = car[2] + fwd[2] * 6f
+                    camInit = true
+                } else {
+                    val kp = 1f - exp(-dt * 7.5f)
+                    val kt = 1f - exp(-dt * 11f)
+                    camPos[0] += (dx - camPos[0]) * kp
+                    camPos[1] += (dy - camPos[1]) * kp
+                    camPos[2] += (dz - camPos[2]) * kp
+                    val tx = car[0] + fwd[0] * 6f
+                    val ty = car[1] + 0.95f
+                    val tz = car[2] + fwd[2] * 6f
+                    camTarget[0] += (tx - camTarget[0]) * kt
+                    camTarget[1] += (ty - camTarget[1]) * kt
+                    camTarget[2] += (tz - camTarget[2]) * kt
+                }
+                camUp[0] = 0f; camUp[1] = 1f; camUp[2] = 0f
+            }
+            1 -> { // Onboard T-cam above halo
+                val px = car[0] + fwd[0] * -0.15f
+                val py = car[1] + 1.42f
+                val pz = car[2] + fwd[2] * -0.15f
+                val tx = px + fwd[0] * 16f
+                val ty = py - 0.42f
+                val tz = pz + fwd[2] * 16f
+                if (!camInit) { camPos[0] = px; camPos[1] = py; camPos[2] = pz; camInit = true }
+                val k = 1f - exp(-dt * 32f)
+                camPos[0] += (px - camPos[0]) * k
+                camPos[1] += (py - camPos[1]) * k
+                camPos[2] += (pz - camPos[2]) * k
+                camTarget[0] = tx; camTarget[1] = ty; camTarget[2] = tz
+                camUp[0] = 0f; camUp[1] = 1f; camUp[2] = 0f
+                fov = 76f
+            }
+            2 -> { // Helmet camera
+                val px = car[0] + fwd[0] * 0.05f
+                val py = car[1] + 1.03f
+                val pz = car[2] + fwd[2] * 0.05f
+                val tx = px + fwd[0] * 15f
+                val ty = py - 0.16f
+                val tz = pz + fwd[2] * 15f
+                if (!camInit) { camPos[0] = px; camPos[1] = py; camPos[2] = pz; camInit = true }
+                val k = 1f - exp(-dt * 40f)
+                camPos[0] += (px - camPos[0]) * k
+                camPos[1] += (py - camPos[1]) * k
+                camPos[2] += (pz - camPos[2]) * k
+                camTarget[0] = tx; camTarget[1] = ty; camTarget[2] = tz
+                camUp[0] = 0f; camUp[1] = 1f; camUp[2] = 0f
+                fov = 82f
+            }
+            3 -> { // Trackside / TV camera
+                val track = controller.track
+                var dx = car[0] - trackCamPos[0]
+                var dz = car[2] - trackCamPos[2]
+                var dist = sqrt(dx * dx + dz * dz)
+                if (!trackCamValid || dist > 105f) {
+                    // Find nearest track sample to player and pick a point ahead beside the barrier.
+                    var bi = 0
+                    var bd = 1e18f
+                    val step = max(1, track.n / 160)
+                    var i = 0
+                    while (i < track.n) {
+                        val ex = track.px[i] - car[0]
+                        val ey = track.py[i] + car[2]
+                        val d = ex * ex + ey * ey
+                        if (d < bd) { bd = d; bi = i }
+                        i += step
+                    }
+                    val s = ((bi.toFloat() / track.n) + 0.014f) % 1f * track.totalLen
+                    val side = if ((bi / max(1, step)) % 2 == 0) 1f else -1f
+                    val lat = side * (track.halfWidth + track.kerbWidth + 9f + track.runoffWidth * 0.35f)
+                    track.worldAt(s, lat, 0f, worldTmp)
+                    trackCamPos[0] = worldTmp[0]
+                    trackCamPos[1] = worldTmp[7] + 4.6f
+                    trackCamPos[2] = worldTmp[2]
+                    trackCamValid = true
+                    dx = car[0] - trackCamPos[0]
+                    dz = car[2] - trackCamPos[2]
+                    dist = sqrt(dx * dx + dz * dz)
+                }
+                camPos[0] = trackCamPos[0]; camPos[1] = trackCamPos[1]; camPos[2] = trackCamPos[2]
+                camTarget[0] = car[0]; camTarget[1] = car[1] + 0.55f; camTarget[2] = car[2]
+                camUp[0] = 0f; camUp[1] = 1f; camUp[2] = 0f
+                fov = (22f + dist * 0.55f).coerceIn(26f, 52f)
+            }
+            else -> { // Cinematic replay orbit
+                val heading = carHeading[0]
+                val ang = heading + 2.35f + 0.35f * sin(timeSec * 0.33f)
+                val radius = 6.4f + 0.8f * sin(timeSec * 0.21f)
+                camPos[0] = car[0] - cos(ang) * radius
+                camPos[1] = car[1] + 1.75f + 0.35f * sin(timeSec * 0.27f)
+                camPos[2] = car[2] + sin(ang) * radius
+                camTarget[0] = car[0] + fwd[0] * 0.8f
+                camTarget[1] = car[1] + 0.65f
+                camTarget[2] = car[2] + fwd[2] * 0.8f
+                camUp[0] = 0f; camUp[1] = 1f; camUp[2] = 0f
+                fov = 48f
+            }
+        }
+        // Surface vibration / kerb shake for onboard cameras.
+        val vibrating = interp(Snap.VIBRATION) > 0.5f || interp(Snap.SURFACE).toInt() == 1
+        if (!showroom && vibrating && cameraMode in 0..2 && controller.playing) {
+            val amp = if (cameraMode == 0) 0.018f else 0.012f
+            camPos[1] += sin(timeSec * 71f) * amp
+            camPos[0] += sin(timeSec * 53f) * amp * 0.6f
+            camTarget[1] += sin(timeSec * 67f) * amp
+        }
+        currentFov += (fov - currentFov) * min(1f, dt * 6f)
+        val aspect = viewW.toFloat() / viewH.toFloat().coerceAtLeast(1f)
+        Matrix.perspectiveM(projMatrix, 0, currentFov.coerceIn(25f, 95f), aspect, 0.12f, 950f)
+        Matrix.setLookAtM(viewMatrix, 0, camPos[0], camPos[1], camPos[2],
+            camTarget[0], camTarget[1], camTarget[2], camUp[0], camUp[1], camUp[2])
+        Matrix.multiplyMM(viewProj, 0, projMatrix, 0, viewMatrix, 0)
+        Matrix.invertM(invViewProj, 0, viewProj, 0)
+    }
+
+    // ------------------------------------------------------------------
+    // 2048x2048 texel-snapped PCF shadow pass
+    // ------------------------------------------------------------------
+    private fun renderShadowMap() {
+        val focus = carWorld[0]
+        val eyeX = focus[0] + sunDir[0] * 70f
+        val eyeY = focus[1] + sunDir[1] * 70f + 1f
+        val eyeZ = focus[2] + sunDir[2] * 70f
+        Matrix.orthoM(tmpA, 0, -45f, 45f, -45f, 45f, 1f, 160f)
+        val upY = if (abs(sunDir[1]) > 0.95f) 0f else 1f
+        Matrix.setLookAtM(tmpB, 0, eyeX, eyeY, eyeZ, focus[0], focus[1] + 0.6f, focus[2],
+            0f, upY, if (upY == 0f) 1f else 0f)
+        Matrix.multiplyMM(lightSpace, 0, tmpA, 0, tmpB, 0)
+        // Snap shadow origin to texel grid in light space to reduce shimmering.
+        val texel = 90f / SHADOW_SIZE
+        val lx = lightSpace[12] / lightSpace[15]
+        val ly = lightSpace[13] / lightSpace[15]
+        val sx = floor(lx / texel) * texel - lx
+        val sy = floor(ly / texel) * texel - ly
+        Matrix.translateM(lightSpace, 0, sx, sy, 0f)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, shadowFbo)
+        GLES30.glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
+        GLES30.glDepthMask(true)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
+        GLES30.glUseProgram(depthProg)
+        GLES30.glUniformMatrix4fv(u(uDepth, "uLightSpace"), 1, false, lightSpace, 0)
+        drawProps(true)
+        drawCars(true)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewW, viewH)
+        GLES30.glEnable(GLES30.GL_BLEND)
+    }
+
+    // ------------------------------------------------------------------
+    // Particles, rain, spray, sparks, gravel and skid marks
+    // ------------------------------------------------------------------
+    private val skidLastL = FloatArray(3)
+    private val skidLastR = FloatArray(3)
+    private val skidLastLValid = BooleanArray(1)
+    private val skidLastRValid = BooleanArray(1)
+    private var skidQuads = 0
+
+    private fun spawnParticle(x: Float, y: Float, z: Float, vx: Float, vy: Float, vz: Float,
+                              life: Float, r: Float, g: Float, b: Float, a: Float, gravity: Float) {
+        if (particles.size >= 400) return
+        particles.add(Particle(x, y, z, vx, vy, vz, life, life, r, g, b, a, 1f, gravity))
+    }
+
+    private fun updateEffects(dt: Float) {
+        val wet = interp(Snap.TRACK_WETNESS).coerceIn(0f, 1f)
+        val rain = interp(Snap.WEATHER_RAIN).coerceIn(0f, 1f)
+        val totalCars = interp(Snap.TOTAL_CARS).toInt().coerceIn(1, 20)
+        val surface = interp(Snap.SURFACE).toInt()
+        val lock = interp(Snap.WHEEL_LOCK)
+        val brake = interp(Snap.BRAKE)
+        val damage = interp(Snap.WING_LEFT) + interp(Snap.WING_RIGHT) + interp(Snap.FLOOR_DAMAGE)
+
+        if (controller.playing) {
+            for (i in 0 until totalCars) {
+                if (i > 0 && interpCar(i, Snap.CAR_ACTIVE) < 0.5f) continue
+                val sp = carSpeed[i]
+                if ((wet > 0.06f || rain > 0.12f) && sp > 8f) {
+                    val rate = (sp / 42f) * (0.25f + wet * 0.75f) * 2.6f
+                    var n = rate * dt * 60f
+                    while (n > 0f) {
+                        if (rng.nextFloat() < n) {
+                            val side = if (rng.nextBoolean()) 1f else -1f
+                            val bx = carWorld[i][0] - carFwd[i][0] * 1.75f + carRight[i][0] * 0.78f * side
+                            val bz = carWorld[i][2] - carFwd[i][2] * 1.75f + carRight[i][2] * 0.78f * side
+                            val by = carWorld[i][1] + 0.14f
+                            spawnParticle(bx, by, bz,
+                                -carFwd[i][0] * sp * 0.16f + (rng.nextFloat() - 0.5f) * 0.8f,
+                                1.1f + rng.nextFloat() * 1.9f,
+                                -carFwd[i][2] * sp * 0.16f + (rng.nextFloat() - 0.5f) * 0.8f,
+                                0.45f + rng.nextFloat() * 0.35f,
+                                0.72f, 0.78f, 0.84f, 0.22f + 0.16f * wet, 1.4f)
+                        }
+                        n -= 1f
+                    }
+                }
+            }
+            // Player gravel dust on runoff.
+            val speed = interp(Snap.SPEED_KMH)
+            if (surface == 2 && speed > 10f) {
+                var n = dt * 70f
+                while (n > 0f) {
+                    if (rng.nextFloat() < n) {
+                        val side = if (rng.nextBoolean()) 1f else -1f
+                        val bx = carWorld[0][0] - carFwd[0][0] * 1.5f + carRight[0][0] * 0.8f * side
+                        val bz = carWorld[0][2] - carFwd[0][2] * 1.5f + carRight[0][2] * 0.8f * side
+                        spawnParticle(bx, carWorld[0][1] + 0.12f, bz,
+                            -carFwd[0][0] * speed * 0.08f + (rng.nextFloat() - 0.5f) * 1.5f,
+                            0.5f + rng.nextFloat() * 1.1f,
+                            -carFwd[0][2] * speed * 0.08f + (rng.nextFloat() - 0.5f) * 1.5f,
+                            0.7f + rng.nextFloat() * 0.4f,
+                            0.55f, 0.47f, 0.35f, 0.42f, 0.5f)
+                    }
+                    n -= 1f
+                }
+            }
+            // Lockup sparks at front wheels.
+            if ((lock > 0.35f || (brake > 0.8f && speed > 120f) || (damage > 0.9f && speed > 60f)) && surface != 2) {
+                var n = dt * 95f
+                while (n > 0f) {
+                    if (rng.nextFloat() < n) {
+                        val side = if (rng.nextBoolean()) 1f else -1f
+                        val bx = carWorld[0][0] + carFwd[0][0] * 1.55f + carRight[0][0] * 0.8f * side
+                        val bz = carWorld[0][2] + carFwd[0][2] * 1.55f + carRight[0][2] * 0.8f * side
+                        spawnParticle(bx, carWorld[0][1] + 0.08f, bz,
+                            -carFwd[0][0] * (2f + rng.nextFloat() * 4f) + (rng.nextFloat() - 0.5f) * 3.5f,
+                            0.6f + rng.nextFloat() * 2.2f,
+                            -carFwd[0][2] * (2f + rng.nextFloat() * 4f) + (rng.nextFloat() - 0.5f) * 3.5f,
+                            0.20f + rng.nextFloat() * 0.22f,
+                            1.0f, 0.62f + rng.nextFloat() * 0.25f, 0.16f, 0.95f, 7.5f)
+                    }
+                    n -= 1f
+                }
+            }
+        }
+        // Advance particles.
+        var i = 0
+        while (i < particles.size) {
+            val p = particles[i]
+            p.life -= dt
+            if (p.life <= 0f) {
+                val last = particles.size - 1
+                particles[i] = particles[last]
+                particles.removeAt(last)
+                continue
+            }
+            p.vy -= p.gravity * dt
+            p.x += p.vx * dt
+            p.y += p.vy * dt
+            p.z += p.vz * dt
+            if (p.y < carWorld[0][1] - 2f) p.y = carWorld[0][1] - 2f
+            i++
+        }
+        updateSkid(dt)
+    }
+
+    private fun updateSkid(dt: Float) {
+        val speed = interp(Snap.SPEED_KMH)
+        val lock = interp(Snap.WHEEL_LOCK)
+        val brake = interp(Snap.BRAKE)
+        val surface = interp(Snap.SURFACE).toInt()
+        val skidding = controller.playing && speed > 8f && surface != 2 &&
+            (lock > 0.30f || brake > 0.78f || (interp(Snap.TYRE_GRAINING) > 0.55f && brake > 0.5f))
+        if (!skidding) {
+            skidLastLValid[0] = false
+            skidLastRValid[0] = false
+            return
+        }
+        val fwd = carFwd[0]
+        val right = carRight[0]
+        val cx = carWorld[0][0] - fwd[0] * 1.58f
+        val cz = carWorld[0][2] - fwd[2] * 1.58f
+        val cy = carWorld[0][1] + 0.045f
+        val lx = cx - right[0] * 0.78f; val lz = cz - right[2] * 0.78f
+        val rx = cx + right[0] * 0.78f; val rz = cz + right[2] * 0.78f
+        val state = controller.currSnap
+        if (skidLastLValid[0]) {
+            emitSkidQuad(skidLastL[0], skidLastL[1], skidLastL[2], lx, cy, lz, right[0], right[2])
+        }
+        if (skidLastRValid[0]) {
+            emitSkidQuad(skidLastR[0], skidLastR[1], skidLastR[2], rx, cy, rz, right[0], right[2])
+        }
+        skidLastL[0] = lx; skidLastL[1] = cy; skidLastL[2] = lz; skidLastLValid[0] = true
+        skidLastR[0] = rx; skidLastR[1] = cy; skidLastR[2] = rz; skidLastRValid[0] = true
+    }
+
+    private fun emitSkidQuad(x0: Float, y0: Float, z0: Float, x1: Float, y1: Float, z1: Float, rx: Float, rz: Float) {
+        val batch = skidBatch ?: return
+        val maxQuads = 900
+        if (skidQuads >= maxQuads) {
+            skidQuads = 0
+            skidLastLValid[0] = false
+            skidLastRValid[0] = false
+        }
+        val w = 0.115f
+        val ax = x0 - rx * w; val az = z0 - rz * w
+        val bx = x0 + rx * w; val bz = z0 + rz * w
+        val cx = x1 - rx * w; val cz = z1 - rz * w
+        val dx = x1 + rx * w; val dz = z1 + rz * w
+        val d = batch.data
+        var o = skidQuads * 6 * 7
+        fun v(x: Float, y: Float, z: Float) {
+            d[o++] = x; d[o++] = y; d[o++] = z
+            d[o++] = 0.015f; d[o++] = 0.015f; d[o++] = 0.018f; d[o++] = 0.58f
+        }
+        v(ax, y0, az); v(bx, y0, bz); v(cx, y1, cz)
+        v(bx, y0, bz); v(dx, y1, dz); v(cx, y1, cz)
+        skidQuads++
+    }
+
+    private fun drawFxBatch(batch: FxBatch, floats: Int, mode: Int, round: Boolean) {
+        if (floats <= 0) return
+        GLES30.glUseProgram(fxProg)
+        GLES30.glUniformMatrix4fv(u(uFx, "uViewProj"), 1, false, viewProj, 0)
+        GLES30.glUniform1f(u(uFx, "uPointScale"), 24f * viewH / 1080f)
+        GLES30.glUniform1i(u(uFx, "uRound"), if (round) 1 else 0)
+        batch.upload(floats)
+        GLES30.glBindVertexArray(batch.vao)
+        GLES30.glDrawArrays(mode, 0, floats / 7)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun drawEffects() {
+        GLES30.glDepthMask(false)
+        // Skid marks (dark translucent strips on track).
+        val skid = skidBatch
+        if (skid != null && skidQuads > 0) {
+            drawFxBatch(skid, skidQuads * 6 * 7, GLES30.GL_TRIANGLES, false)
+        }
+        // Particles: spray, gravel dust, sparks.
+        val pts = pointBatch
+        if (pts != null && particles.isNotEmpty()) {
+            val d = pts.data
+            var o = 0
+            for (p in particles) {
+                if (o + 7 > d.size) break
+                val fade = (p.life / p.maxLife).coerceIn(0f, 1f)
+                d[o++] = p.x; d[o++] = p.y; d[o++] = p.z
+                d[o++] = p.r; d[o++] = p.g; d[o++] = p.b; d[o++] = p.a * (0.35f + 0.65f * fade)
+            }
+            GLES30.glUseProgram(fxProg)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            drawFxBatch(pts, o, GLES30.GL_POINTS, true)
+        }
+        // Rain streaks
+        val rain = interp(Snap.WEATHER_RAIN).coerceIn(0f, 1f)
+        val lines = lineBatch
+        if (rain > 0.02f && lines != null) {
+            val dropCount = 700
+            if (!rainInit) {
+                for (i in 0 until dropCount) {
+                    rainDrops[i * 4 + 0] = (rng.nextFloat() - 0.5f) * 44f
+                    rainDrops[i * 4 + 1] = (rng.nextFloat() - 0.3f) * 22f
+                    rainDrops[i * 4 + 2] = (rng.nextFloat() - 0.5f) * 44f
+                    rainDrops[i * 4 + 3] = 20f + rng.nextFloat() * 12f
+                }
+                rainInit = true
+            }
+            val dt = min(0.05f, max(0.001f, controller.lastDt))
+            val windX = 2.4f
+            val windZ = -1.3f
+            val d = lines.data
+            var o = 0
+            val alpha = 0.18f + 0.30f * rain
+            for (i in 0 until dropCount) {
+                var x = rainDrops[i * 4 + 0]
+                var y = rainDrops[i * 4 + 1]
+                var z = rainDrops[i * 4 + 2]
+                val sp = rainDrops[i * 4 + 3]
+                y -= sp * dt
+                x += windX * dt
+                z += windZ * dt
+                if (y < -6f) y += 24f
+                if (x > 22f) x -= 44f else if (x < -22f) x += 44f
+                if (z > 22f) z -= 44f else if (z < -22f) z += 44f
+                rainDrops[i * 4 + 0] = x
+                rainDrops[i * 4 + 1] = y
+                rainDrops[i * 4 + 2] = z
+                val wx = camPos[0] + x
+                val wy = camPos[1] + y - 2f
+                val wz = camPos[2] + z
+                val len = 0.34f + sp * 0.018f
+                if (o + 14 > d.size) break
+                d[o++] = wx; d[o++] = wy; d[o++] = wz
+                d[o++] = 0.74f; d[o++] = 0.80f; d[o++] = 0.90f; d[o++] = alpha
+                d[o++] = wx - windX * 0.018f; d[o++] = wy + len; d[o++] = wz - windZ * 0.018f
+                d[o++] = 0.80f; d[o++] = 0.86f; d[o++] = 0.96f; d[o++] = alpha * 0.25f
+            }
+            GLES30.glUseProgram(fxProg)
+            GLES30.glUniformMatrix4fv(u(uFx, "uViewProj"), 1, false, viewProj, 0)
+            GLES30.glUniform1i(u(uFx, "uRound"), 0)
+            lines.upload(o)
+            GLES30.glBindVertexArray(lines.vao)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, o / 7)
+            GLES30.glBindVertexArray(0)
+        }
+        GLES30.glDepthMask(true)
+    }
+
+    // ------------------------------------------------------------------
+    // Frame
+    // ------------------------------------------------------------------
+    private fun setUniform1f(name: String, v: Float) {
+        val loc = u(uPbr, name)
+        if (loc >= 0) GLES30.glUniform1f(loc, v)
     }
 
     override fun onDrawFrame(gl: GL10?) {
         val now = System.nanoTime()
-        val dt = if (lastFrameNanos == 0L) {
-            0f
-        } else {
-            ((now - lastFrameNanos) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.05f)
-        }
-        lastFrameNanos = now
+        var dt = if (lastNs == 0L) 1f / 60f else (now - lastNs) / 1_000_000_000f
+        lastNs = now
+        dt = dt.coerceIn(0.0005f, 0.05f)
+        timeSec += dt
+        controller.onFrame(dt)
+        if (!glReady) return
+        val track = controller.track
+        if (track.n < 3 || viewW < 2 || viewH < 2) return
 
-        controller.advance(dt)
-        visDt = if (controller.menuOpen) 0f else dt
-        if (viewportW <= 0 || viewportH <= 0) return
+        syncSnapshot(dt)
+        setupEnvironment()
+        loadCircuitResources()
+        updateCamera(dt)
+        updateEffects(dt)
 
-        updateScene()
-        updateParticles()
-        renderShadowPass()
-        renderMainPass()
-        renderSprites()
-    }
+        renderShadowMap()
 
-    // ------------------------------------------------------------------
-    // Pose interpolation, camera and shadow matrix
-    // ------------------------------------------------------------------
-
-    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
-
-    private fun lerpAngle(a: Float, b: Float, t: Float): Float {
-        var d = b - a
-        while (d > PI.toFloat()) d -= (PI * 2.0).toFloat()
-        while (d < -PI.toFloat()) d += (PI * 2.0).toFloat()
-        return a + d * t
-    }
-
-    private fun updateScene() {
-        val prev = controller.prevSnap
-        val curr = controller.currSnap
-        if (prev.size < Snap.LEN || curr.size < Snap.LEN) return
-        val alpha = controller.alpha.coerceIn(0f, 1f)
-
-        if (controller.cameraResetToken != lastCameraToken) {
-            lastCameraToken = controller.cameraResetToken
-            cameraReady = false
-            clearSparks()
-        }
-
-        // Player is car index 5, rivals are 0..4.
-        val playerIdx = 5
-        val px = lerp(prev[Snap.X], curr[Snap.X], alpha)
-        val pz = lerp(prev[Snap.Y], curr[Snap.Y], alpha)
-        val ph = lerpAngle(prev[Snap.HEADING], curr[Snap.HEADING], alpha)
-        carActive[playerIdx] = true
-        carX[playerIdx] = px
-        carZ[playerIdx] = pz
-        carHeading[playerIdx] = ph
-        carY[playerIdx] = 0.025f
-        carSpeed[playerIdx] = max(0f, lerp(prev[Snap.SPEED_KMH], curr[Snap.SPEED_KMH], alpha)) / 3.6f
-        carSteer[playerIdx] = lerp(prev[Snap.STEER], curr[Snap.STEER], alpha).coerceIn(-1f, 1f)
-        carBrake[playerIdx] = lerp(prev[Snap.BRAKE], curr[Snap.BRAKE], alpha).coerceIn(0f, 1f)
-        carCompound[playerIdx] = curr[Snap.COMPOUND].toInt().coerceIn(0, 2)
-        val playerDrs = if (curr[Snap.DRS_STATE] > 1.5f) 1f else 0f
-
-        for (i in 0 until RIVAL_COUNT) {
-            val base = Snap.rivalBase(i)
-            val active = curr[base + Snap.RIVAL_ACTIVE] > 0.5f
-            carActive[i] = active
-            if (!active) {
-                carDrsOpen[i] = 0f
-                continue
-            }
-            val wasActive = prev[base + Snap.RIVAL_ACTIVE] > 0.5f
-            if (wasActive) {
-                carX[i] = lerp(prev[base + Snap.RIVAL_X], curr[base + Snap.RIVAL_X], alpha)
-                carZ[i] = lerp(prev[base + Snap.RIVAL_Y], curr[base + Snap.RIVAL_Y], alpha)
-                carHeading[i] = lerpAngle(prev[base + Snap.RIVAL_HEADING], curr[base + Snap.RIVAL_HEADING], alpha)
-            } else {
-                carX[i] = curr[base + Snap.RIVAL_X]
-                carZ[i] = curr[base + Snap.RIVAL_Y]
-                carHeading[i] = curr[base + Snap.RIVAL_HEADING]
-            }
-            carY[i] = 0.025f
-            carSpeed[i] = if (wasActive) {
-                max(0f, lerp(prev[base + Snap.RIVAL_SPEED], curr[base + Snap.RIVAL_SPEED], alpha)) / 3.6f
-            } else {
-                max(0f, curr[base + Snap.RIVAL_SPEED]) / 3.6f
-            }
-            carSteer[i] = 0f
-            carBrake[i] = 0f
-            carCompound[i] = 1
-        }
-        carDrsOpen[playerIdx] = smoothToward(carDrsOpen[playerIdx], playerDrs, 11f)
-
-        for (i in 0 until RIVAL_COUNT) {
-            carDrsOpen[i] = if (carActive[i]) smoothToward(carDrsOpen[i], 0f, 11f) else 0f
-        }
-
-        // Wheel spin accumulates with road speed. Scale by dt.
-        for (c in 0 until CAR_COUNT) {
-            if (!carActive[c]) continue
-            var spin = carSpin[c] + (carSpeed[c] / 0.36f) * visDt
-            if (spin > (PI * 200.0).toFloat()) spin -= (PI * 200.0).toFloat()
-            carSpin[c] = spin
-
-            val m = carMats[c]
-            Matrix.setIdentityM(m, 0)
-            Matrix.translateM(m, 0, carX[c], carY[c], carZ[c])
-            Matrix.rotateM(m, 0, (PI.toFloat() * 0.5f - carHeading[c]) * RAD2DEG, 0f, 1f, 0f)
-
-            for (w in 0 until 4) {
-                val lx = if ((w and 1) == 0) 0.80f else -0.80f
-                val lz = if (w < 2) 1.75f else -1.75f
-                val wm = wheelMats[c * 4 + w]
-                Matrix.translateM(wm, 0, m, 0, lx, 0.36f, lz)
-                if (w < 2) {
-                    Matrix.rotateM(wm, 0, -carSteer[c] * 34f, 0f, 1f, 0f)
-                }
-                Matrix.rotateM(wm, 0, carSpin[c] * RAD2DEG, 1f, 0f, 0f)
-            }
-            val fm = flapMats[c]
-            Matrix.translateM(fm, 0, m, 0, 0f, 1.045f, -2.48f)
-            Matrix.rotateM(fm, 0, carDrsOpen[c] * 62f, 1f, 0f, 0f)
-        }
-
-        // Velocity-lead 2.5D camera, smoothed per render frame after pose interpolation.
-        val pxNow = carX[playerIdx]
-        val pzNow = carZ[playerIdx]
-        val phNow = carHeading[playerIdx]
-        val speedKmh = max(0f, lerp(prev[Snap.SPEED_KMH], curr[Snap.SPEED_KMH], alpha))
-        val speedFrac = (speedKmh / 330f).coerceIn(0f, 1f)
-        val lead = (6f + carSpeed[playerIdx] * 0.46f).coerceAtMost(36f)
-        val tx = pxNow + cos(phNow) * lead
-        val tz = pzNow + sin(phNow) * lead
-        val span = 132f + (205f - 132f) * speedFrac
-        val targetDist = span / VISIBLE_SPAN_COEFF
-        if (!cameraReady) {
-            camTargetX = tx
-            camTargetZ = tz
-            camDist = targetDist
-            cameraReady = true
-            sceneReady = true
-        } else {
-            val k = 1f - exp(-visDt * 5.5f)
-            camTargetX += (tx - camTargetX) * k
-            camTargetZ += (tz - camTargetZ) * k
-            val kz = 1f - exp(-visDt * 2.4f)
-            camDist += (targetDist - camDist) * kz
-        }
-
-        var shakeX = 0f
-        var shakeZ = 0f
-        if (!controller.menuOpen && curr[Snap.SURFACE].toInt() == 1 && curr[Snap.VIBRATION] > 0.5f) {
-            val t = controller.animationTime
-            shakeX = sin(t * 71f) * 0.10f
-            shakeZ = cos(t * 59f) * 0.08f
-        }
-        val sinE = sin(CAMERA_ELEV_RAD)
-        val cosE = cos(CAMERA_ELEV_RAD)
-        camEyeX = camTargetX + shakeX * cosE
-        camEyeY = camDist * sinE
-        camEyeZ = camTargetZ + camDist * cosE + shakeZ * cosE
-        Matrix.setLookAtM(
-            viewM, 0,
-            camEyeX, camEyeY, camEyeZ,
-            camTargetX + shakeX, 0f, camTargetZ + shakeZ,
-            0f, 1f, 0f
-        )
-        Matrix.perspectiveM(projM, 0, FOV_Y, viewportW.toFloat() / viewportH.toFloat(), 1.5f, 900f)
-        Matrix.multiplyMM(viewProjM, 0, projM, 0, viewM, 0)
-        // Camera right/up rows for camera-facing billboards.
-        camRightX = viewM[0]; camRightY = viewM[4]; camRightZ = viewM[8]
-        camUpX = viewM[1]; camUpY = viewM[5]; camUpZ = viewM[9]
-
-        computeLightMatrix(pxNow, pzNow)
-    }
-
-    private fun smoothToward(current: Float, target: Float, rate: Float): Float {
-        if (visDt <= 0f) return current
-        val k = 1f - exp(-visDt * rate)
-        return current + (target - current) * k
-    }
-
-    /** Texel-snapped orthographic shadow frustum following the player car. */
-    private fun computeLightMatrix(centerX: Float, centerZ: Float) {
-        val sunX = SUN_DIR[0]
-        val sunY = SUN_DIR[1]
-        val sunZ = SUN_DIR[2]
-        // Unsnapped light view to find the centre in light space.
-        Matrix.setLookAtM(
-            lightViewM, 0,
-            centerX + sunX * SUN_DISTANCE, sunY * SUN_DISTANCE, centerZ + sunZ * SUN_DISTANCE,
-            centerX, 0f, centerZ,
-            0f, 1f, 0f
-        )
-        tmpInVec[0] = centerX; tmpInVec[1] = 0f; tmpInVec[2] = centerZ; tmpInVec[3] = 1f
-        Matrix.multiplyMV(tmpOutVec, 0, lightViewM, 0, tmpInVec, 0)
-        val texel = (SHADOW_HALF_EXTENT * 2f) / shadowSize.toFloat()
-        val qx = floor(tmpOutVec[0] / texel + 0.5f) * texel
-        val qy = floor(tmpOutVec[1] / texel + 0.5f) * texel
-        val dx = qx - tmpOutVec[0]
-        val dy = qy - tmpOutVec[1]
-        // Light-space X/Y axes in world space (rows of the view rotation).
-        val rx = lightViewM[0]; val ry = lightViewM[4]; val rz = lightViewM[8]
-        val ux = lightViewM[1]; val uy = lightViewM[5]; val uz = lightViewM[9]
-        val adjX = centerX + rx * dx + ux * dy
-        val adjY = ry * dx + uy * dy
-        val adjZ = centerZ + rz * dx + uz * dy
-        Matrix.setLookAtM(
-            lightViewM, 0,
-            adjX + sunX * SUN_DISTANCE, adjY + sunY * SUN_DISTANCE, adjZ + sunZ * SUN_DISTANCE,
-            adjX, adjY, adjZ,
-            0f, 1f, 0f
-        )
-        Matrix.orthoM(
-            lightProjM, 0,
-            -SHADOW_HALF_EXTENT, SHADOW_HALF_EXTENT,
-            -SHADOW_HALF_EXTENT, SHADOW_HALF_EXTENT,
-            1f, SHADOW_FAR
-        )
-        Matrix.multiplyMM(lightVPM, 0, lightProjM, 0, lightViewM, 0)
-    }
-
-    // ------------------------------------------------------------------
-    // Shadow pass
-    // ------------------------------------------------------------------
-
-    private fun renderShadowPass() {
-        val assets = carAssets ?: return
-        if (!shadowsReady) return
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, shadowFbo)
-        GLES30.glViewport(0, 0, shadowSize, shadowSize)
-        GLES30.glColorMask(false, false, false, false)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
         GLES30.glDisable(GLES30.GL_BLEND)
-        GLES30.glClear(GLES30.GL_DEPTH_BUFFER_BIT)
-        GLES30.glUseProgram(shadowProgram)
-        GLES30.glUniformMatrix4fv(uShadowLightVP, 1, false, lightVPM, 0)
-        GLES30.glUniformMatrix4fv(uShadowModel, 1, false, identityM, 0)
-        track?.barrier?.draw()
-        for (c in 0 until CAR_COUNT) {
-            if (!carActive[c]) continue
-            val car = assets.cars[liveryFor(c)]
-            GLES30.glUniformMatrix4fv(uShadowModel, 1, false, carMats[c], 0)
-            car.paint.draw()
-            car.carbon.draw()
-            car.helmet.draw()
-            GLES30.glUniformMatrix4fv(uShadowModel, 1, false, flapMats[c], 0)
-            car.drsFlap.draw()
-            val wheels = assets.wheels[carCompound[c]]
-            for (w in 0 until 4) {
-                GLES30.glUniformMatrix4fv(uShadowModel, 1, false, wheelMats[c * 4 + w], 0)
-                wheels.wheel.draw()
-            }
-        }
-        GLES30.glColorMask(true, true, true, true)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-    }
-
-    private fun liveryFor(carIndex: Int): Int = if (carIndex == 5) 5 else carIndex
-
-    // ------------------------------------------------------------------
-    // Main PBR pass
-    // ------------------------------------------------------------------
-
-    private fun renderMainPass() {
-        val atlas = atlas ?: return
-        val track = track ?: return
-        val assets = carAssets ?: return
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        GLES30.glViewport(0, 0, viewportW, viewportH)
-        GLES30.glClearColor(0.035f, 0.055f, 0.045f, 1f)
+        GLES30.glClearColor(fogColor[0] * 0.25f, fogColor[1] * 0.28f, fogColor[2] * 0.35f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
-        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
-        GLES30.glDepthMask(true)
-        GLES30.glDisable(GLES30.GL_BLEND)
-        GLES30.glDisable(GLES30.GL_CULL_FACE)
 
-        GLES30.glUseProgram(mainProgram)
-        GLES30.glUniformMatrix4fv(uMainViewProj, 1, false, viewProjM, 0)
-        GLES30.glUniformMatrix4fv(uMainLightVP, 1, false, lightVPM, 0)
-        GLES30.glUniform3f(uMainCameraPos, camEyeX, camEyeY, camEyeZ)
-        GLES30.glUniform3f(uMainSunDir, SUN_DIR[0], SUN_DIR[1], SUN_DIR[2])
-        GLES30.glUniform3f(uMainSunColor, 2.55f, 2.42f, 2.22f)
-        GLES30.glUniform3f(uMainSkyColor, 0.34f, 0.47f, 0.70f)
-        GLES30.glUniform3f(uMainGroundColor, 0.14f, 0.16f, 0.12f)
-        GLES30.glUniform1f(uMainShadowTexel, 1f / shadowSize.toFloat())
-        GLES30.glUniform1f(uMainShadowStrength, if (shadowsReady) 1f else 0f)
+        drawSky()
 
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (shadowsReady) shadowTex else 0)
-
-        // Track surfaces.
-        drawMaterial(track.grass, identityM, atlas.grass, true, 1f, 1f, 1f, 1.05f, 0.0f, 0f, 0f, 0f)
-        drawMaterial(track.gravel, identityM, atlas.gravel, true, 1f, 1f, 1f, 1.0f, 0.0f, 0f, 0f, 0f)
-        drawMaterial(track.road, identityM, atlas.asphalt, true, 1f, 1f, 1f, 1.0f, 0.02f, 0f, 0f, 0f)
-        drawMaterial(track.kerb, identityM, atlas.kerb, true, 1f, 1f, 1f, 1.0f, 0.0f, 0f, 0f, 0f)
-        drawMaterial(track.details, identityM, null, false, 1f, 1f, 1f, 0.55f, 0.0f, 0f, 0f, 0f)
-        drawMaterial(track.barrier, identityM, null, false, 1f, 1f, 1f, 0.84f, 0.0f, 0f, 0f, 0f)
-
-        // Cars: bodywork, carbon, helmet, DRS flap, wheels, brake discs and rain light.
-        val t = controller.animationTime
-        for (c in 0 until CAR_COUNT) {
-            if (!carActive[c]) continue
-            val car = assets.cars[liveryFor(c)]
-            val model = carMats[c]
-            drawMaterial(car.paint, model, null, false, 1f, 1f, 1f, 0.26f, 0.62f, 0f, 0f, 0f)
-            drawMaterial(car.carbon, model, atlas.carbon, true, 1f, 1f, 1f, 1.0f, 0.42f, 0f, 0f, 0f)
-            drawMaterial(car.helmet, model, null, false, 1f, 1f, 1f, 0.11f, 0.46f, 0f, 0f, 0f)
-            drawMaterial(car.drsFlap, flapMats[c], null, false, 1f, 1f, 1f, 0.24f, 0.62f, 0f, 0f, 0f)
-            val pulse = 0.86f + 0.14f * sin(t * 8.5f + c)
-            drawMaterial(car.emissive, model, null, false, 0f, 0f, 0f, 0.5f, 0.0f, 2.4f * pulse, 0.10f, 0.06f)
-
-            val wheels = assets.wheels[carCompound[c]]
-            for (w in 0 until 4) {
-                drawMaterial(wheels.wheel, wheelMats[c * 4 + w], null, false, 1f, 1f, 1f, 0.58f, 0.18f, 0f, 0f, 0f)
-            }
-            val brake = carBrake[c]
-            if (brake > 0.06f) {
-                val glowR = brake * (2.5f + 0.45f * sin(t * 43f + c * 1.7f))
-                val glowG = brake * 0.52f
-                val glowB = brake * 0.07f
-                for (w in 0 until 4) {
-                    drawMaterial(wheels.brakeGlow, wheelMats[c * 4 + w], null, false, 0f, 0f, 0f, 0.4f, 0.0f, glowR, glowG, glowB)
-                }
-            }
-        }
-    }
-
-    private fun drawMaterial(
-        mesh: GpuMesh,
-        model: FloatArray,
-        layer: TextureAtlas.Layer?,
-        useTextures: Boolean,
-        tintR: Float, tintG: Float, tintB: Float,
-        roughness: Float, metallic: Float,
-        emR: Float, emG: Float, emB: Float
-    ) {
-        val atlas = atlas ?: return
-        if (useTextures && layer != null) {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.albedoTex)
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, layer.normalRoughTex)
-            GLES30.glUniform1f(uMainUseTextures, 1f)
-            GLES30.glUniform1f(uMainRoughness, roughness)
-        } else {
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, atlas.asphalt.albedoTex)
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, atlas.asphalt.normalRoughTex)
-            GLES30.glUniform1f(uMainUseTextures, 0f)
-            GLES30.glUniform1f(uMainRoughness, roughness)
-        }
-        GLES30.glUniformMatrix4fv(uMainModel, 1, false, model, 0)
-        GLES30.glUniform3f(uMainTint, tintR, tintG, tintB)
-        GLES30.glUniform1f(uMainMetallic, metallic)
-        GLES30.glUniform3f(uMainEmissive, emR, emG, emB)
-        mesh.draw()
-    }
-
-    // ------------------------------------------------------------------
-    // Particle pool and additive billboard sprites
-    // ------------------------------------------------------------------
-
-    private fun nextRand(): Float {
-        var x = rngState
-        x = x xor (x shl 13)
-        x = x xor (x ushr 17)
-        x = x xor (x shl 5)
-        rngState = x
-        return ((x ushr 8) and 0xFFFF) / 65536f
-    }
-
-    private fun clearSparks() {
-        for (i in 0 until MAX_SPARKS) sparkLife[i] = 0f
-        sparkAccum = 0f
-        sparkCursor = 0
-    }
-
-    private fun spawnSpark() {
-        val i = sparkCursor
-        sparkCursor = (sparkCursor + 1) % MAX_SPARKS
-        val heading = carHeading[5]
-        val lx = (nextRand() * 2f - 1f) * 0.34f
-        val lz = -1.55f - nextRand() * 0.35f
-        val fx = cos(heading)
-        val fz = sin(heading)
-        // Local +X is car-left.
-        val wx = carX[5] + sin(heading) * lx + fx * lz
-        val wz = carZ[5] - cos(heading) * lx + fz * lz
-        sparkX[i] = wx
-        sparkY[i] = 0.055f
-        sparkZ[i] = wz
-        val back = 2f + nextRand() * 5f
-        val side = (nextRand() - 0.5f) * 3.2f
-        sparkVx[i] = -fx * back - fz * side
-        sparkVz[i] = -fz * back + fx * side
-        sparkVy[i] = 0.5f + nextRand() * 2.6f
-        val life = 0.18f + nextRand() * 0.34f
-        sparkLife[i] = life
-        sparkMaxLife[i] = life
-        sparkSize[i] = 0.035f + nextRand() * 0.065f
-    }
-
-    private fun updateParticles() {
-        val dt = visDt
-        if (dt <= 0f) return
-        for (i in 0 until MAX_SPARKS) {
-            if (sparkLife[i] <= 0f) continue
-            sparkLife[i] -= dt
-            if (sparkLife[i] <= 0f) continue
-            sparkVy[i] -= 13.5f * dt
-            val drag = exp(-dt * 1.4f)
-            sparkVx[i] *= drag
-            sparkVz[i] *= drag
-            sparkX[i] += sparkVx[i] * dt
-            sparkY[i] += sparkVy[i] * dt
-            sparkZ[i] += sparkVz[i] * dt
-            if (sparkY[i] < 0.015f) {
-                sparkY[i] = 0.015f
-                sparkVy[i] = -sparkVy[i] * 0.36f
-            }
-        }
-        if (controller.menuOpen) return
-        val curr = controller.currSnap
-        val phase = curr[Snap.RACE_PHASE].toInt()
-        if (phase != Snap.PHASE_RACING && phase != Snap.PHASE_TIME_TRIAL) return
-        val speed = carSpeed[5]
-        if (speed < 12f) return
-        val surface = curr[Snap.SURFACE].toInt()
-        val lock = curr[Snap.WHEEL_LOCK]
-        var rate = 0f
-        when (surface) {
-            1 -> rate = 34f + speed * 1.1f
-            2, 3 -> rate = 68f + speed * 2.4f
-        }
-        if (lock > 0.2f) rate += 55f * lock
-        if (rate <= 0f) return
-        sparkAccum += rate * dt
-        var spawned = 0
-        while (sparkAccum >= 1f && spawned < 6) {
-            sparkAccum -= 1f
-            spawnSpark()
-            spawned++
-        }
-        if (sparkAccum > 6f) sparkAccum = 6f
-    }
-
-    private fun beginSprites() {
-        spriteFloatCount = 0
-    }
-
-    private fun addSprite(
-        cx: Float, cy: Float, cz: Float,
-        halfW: Float, halfH: Float,
-        r: Float, g: Float, b: Float, a: Float,
-        mode: Float
-    ) {
-        val base = spriteFloatCount
-        if (base + SPRITE_FLOATS_PER_QUAD > spriteVertices.size) return
-        val rx = camRightX * halfW
-        val ry = camRightY * halfW
-        val rz = camRightZ * halfW
-        val ux = camUpX * halfH
-        val uy = camUpY * halfH
-        val uz = camUpZ * halfH
-        var o = base
-        // bottom-left
-        o = putSpriteVertex(o, cx - rx - ux, cy - ry - uy, cz - rz - uz, 0f, 0f, r, g, b, a, mode)
-        // bottom-right
-        o = putSpriteVertex(o, cx + rx - ux, cy + ry - uy, cz + rz - uz, 1f, 0f, r, g, b, a, mode)
-        // top-right
-        o = putSpriteVertex(o, cx + rx + ux, cy + ry + uy, cz + rz + uz, 1f, 1f, r, g, b, a, mode)
-        // bottom-left
-        o = putSpriteVertex(o, cx - rx - ux, cy - ry - uy, cz - rz - uz, 0f, 0f, r, g, b, a, mode)
-        // top-right
-        o = putSpriteVertex(o, cx + rx + ux, cy + ry + uy, cz + rz + uz, 1f, 1f, r, g, b, a, mode)
-        // top-left
-        o = putSpriteVertex(o, cx - rx + ux, cy - ry + uy, cz - rz + uz, 0f, 1f, r, g, b, a, mode)
-        spriteFloatCount = o
-    }
-
-    private fun putSpriteVertex(
-        o: Int, x: Float, y: Float, z: Float, u: Float, v: Float,
-        r: Float, g: Float, b: Float, a: Float, mode: Float
-    ): Int {
-        spriteVertices[o] = x
-        spriteVertices[o + 1] = y
-        spriteVertices[o + 2] = z
-        spriteVertices[o + 3] = u
-        spriteVertices[o + 4] = v
-        spriteVertices[o + 5] = r
-        spriteVertices[o + 6] = g
-        spriteVertices[o + 7] = b
-        spriteVertices[o + 8] = a
-        spriteVertices[o + 9] = mode
-        return o + SPRITE_STRIDE
-    }
-
-    private fun worldLocalX(car: Int, lx: Float, lz: Float): Float =
-        carX[car] + sin(carHeading[car]) * lx + cos(carHeading[car]) * lz
-
-    private fun worldLocalZ(car: Int, lx: Float, lz: Float): Float =
-        carZ[car] - cos(carHeading[car]) * lx + sin(carHeading[car]) * lz
-
-    private fun renderSprites() {
-        beginSprites()
-        val curr = controller.currSnap
-        val t = controller.animationTime
-        val playerThrottle = curr[Snap.THROTTLE].coerceIn(0f, 1f)
-        for (c in 0 until CAR_COUNT) {
-            if (!carActive[c]) continue
-            val throttle = if (c == 5) playerThrottle else if (carSpeed[c] > 2f) 0.42f else 0.1f
-            val brake = carBrake[c]
-            // Rear rain light glow.
-            val rainX = worldLocalX(c, 0f, -2.45f)
-            val rainZ = worldLocalZ(c, 0f, -2.45f)
-            val rainPulse = 0.78f + 0.22f * sin(t * 9f + c * 1.3f)
-            addSprite(
-                rainX, 0.50f, rainZ, 0.40f + brake * 0.20f, 0.40f + brake * 0.20f,
-                1.0f, 0.07f, 0.04f, (0.55f + brake * 0.5f) * rainPulse, 0f
-            )
-            // Exhaust bloom.
-            val exX = worldLocalX(c, 0f, -2.62f)
-            val exZ = worldLocalZ(c, 0f, -2.62f)
-            val exSize = 0.38f + 0.34f * throttle
-            addSprite(
-                exX, 0.45f, exZ, exSize, exSize * 0.8f,
-                1.0f, 0.40f + 0.18f * throttle, 0.10f,
-                (0.22f + 0.46f * throttle) * (0.85f + 0.15f * sin(t * 27f + c)), 0f
-            )
-            // Heat shimmer ribbon rising behind the car.
-            if (carSpeed[c] > 4f || throttle > 0.2f) {
-                val hX = worldLocalX(c, 0f, -2.78f)
-                val hZ = worldLocalZ(c, 0f, -2.78f)
-                addSprite(
-                    hX, 0.72f, hZ, 0.55f, 0.95f,
-                    0.36f, 0.48f, 0.66f, 0.17f + 0.28f * throttle, 1f
-                )
-            }
-        }
-        // Titanium skid-block sparks.
-        for (i in 0 until MAX_SPARKS) {
-            val life = sparkLife[i]
-            if (life <= 0f) continue
-            val frac = (life / max(0.001f, sparkMaxLife[i])).coerceIn(0f, 1f)
-            val size = sparkSize[i] * (0.7f + 0.6f * frac)
-            addSprite(
-                sparkX[i], sparkY[i], sparkZ[i], size, size,
-                1.0f, 0.38f + 0.55f * frac, 0.10f + 0.36f * frac * frac, frac, 2f
-            )
-        }
-        if (spriteFloatCount == 0) return
-
-        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, spriteVbo)
-        spriteScratch.position(0)
-        spriteScratch.put(spriteVertices, 0, spriteFloatCount)
-        spriteScratch.position(0)
-        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, spriteFloatCount * 4, spriteScratch)
-
-        GLES30.glUseProgram(spriteProgram)
-        GLES30.glUniformMatrix4fv(uSpriteViewProj, 1, false, viewProjM, 0)
-        GLES30.glUniform1f(uSpriteTime, t)
-        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
-        GLES30.glDepthMask(false)
         GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE)
-        GLES30.glDisable(GLES30.GL_CULL_FACE)
-        GLES30.glBindVertexArray(spriteVao)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, spriteFloatCount / SPRITE_STRIDE)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glUseProgram(pbrProg)
+        setPbrGlobals(pbrProg, viewProj, camPos)
+        // Fallback textures on units 1/2 so sampler validation never fails.
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+
+        drawTrack()
+        drawProps(false)
+        drawCars(false)
+        drawEffects()
+
         GLES30.glBindVertexArray(0)
-        GLES30.glDisable(GLES30.GL_BLEND)
-        GLES30.glDepthMask(true)
         GLES30.glUseProgram(0)
     }
 }

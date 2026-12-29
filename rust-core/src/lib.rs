@@ -15,6 +15,7 @@ const NEW_STRING_UTF: usize = 167;
 const GET_STRING_UTF_CHARS: usize = 169;
 const RELEASE_STRING_UTF_CHARS: usize = 170;
 const NEW_FLOAT_ARRAY: usize = 181;
+const GET_FLOAT_ARRAY_REGION: usize = 205;
 const SET_FLOAT_ARRAY_REGION: usize = 213;
 
 type NewStringUtfFn = unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void;
@@ -25,6 +26,8 @@ type ReleaseStringUtfCharsFn =
 type NewFloatArrayFn = unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void;
 type SetFloatArrayRegionFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, *const f32);
+type GetFloatArrayRegionFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32, *mut f32);
 
 /// Pure Rust greeting logic (unit-testable without Android/JNI).
 pub fn greeting_for(name: &str) -> String {
@@ -317,6 +320,164 @@ pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeTrackGeom
     }
     set_float_array_region(env, array, 0, &geometry);
     array
+}
+
+
+
+unsafe fn get_float_array_region(
+    env: *mut *const *const c_void,
+    array: *mut c_void,
+    out: &mut [f32],
+) -> bool {
+    if array.is_null() {
+        return false;
+    }
+    let table = *env;
+    let get_region: GetFloatArrayRegionFn =
+        std::mem::transmute(*table.add(GET_FLOAT_ARRAY_REGION));
+    get_region(
+        env as *mut c_void,
+        array,
+        0,
+        out.len() as i32,
+        out.as_mut_ptr(),
+    );
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeStartWeekend(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    session: i32,
+    circuit: i32,
+    distance_mode: i32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.start_weekend(
+                session.clamp(0, 3) as u8,
+                circuit.clamp(0, 5) as u8,
+                distance_mode.clamp(0, 3) as u8,
+            );
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSetSetup(
+    env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    array: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut buf = [0.0f32; vehicle::SETUP_LEN];
+        if get_float_array_region(env, array, &mut buf) {
+            if let Ok(mut g) = game().lock() {
+                g.set_setup_flat(&buf);
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSetWeatherRain(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    rain: f32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.set_weather_rain(rain);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeTriggerFlag(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    flag: i32,
+    duration: f32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.trigger_flag(flag.clamp(0, 3) as u8, duration);
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSkipQualiSegment(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.skip_qualifying_segment();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeFinishSessionNow(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.finish_session_now();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeTogglePitRequest(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.toggle_pit_request();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeTogglePitLimiter(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.toggle_pit_limiter();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeToggleWingRepair(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.toggle_wing_repair();
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_nativeSelectNextCompound(
+    _env: *mut *const *const c_void,
+    _thiz: *mut c_void,
+    compound: i32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = game().lock() {
+            g.select_next_compound(compound);
+        }
+    }));
 }
 
 #[cfg(test)]

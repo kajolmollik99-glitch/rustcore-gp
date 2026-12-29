@@ -1,25 +1,29 @@
 package com.example.rusthello
 
-import android.app.ActivityManager
-import android.content.Context
-import android.content.pm.ActivityInfo
+import android.app.Activity
+import android.content.res.AssetManager
+import android.os.Build
 import android.os.Bundle
-import android.view.ViewGroup
+import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
+    companion object {
+        @Volatile var appAssets: AssetManager? = null
+        init {
+            System.loadLibrary("rust_core")
+        }
+    }
 
-    // Existing starter JNI functions (kept intact).
-    external fun helloFromRust(): String
+    lateinit var controller: GameController
+    lateinit var glView: GameGLSurfaceView
+    lateinit var hud: HudOverlayView
+    lateinit var renderer: GameRenderer
+
     external fun greetFromRust(name: String): String
     external fun addFromRust(a: Int, b: Int): Int
 
-    // Racing simulation JNI API (implemented in rust-core/src/lib.rs).
     external fun nativeStep(dt: Float)
     external fun nativeSetInputs(throttle: Float, brake: Float, steer: Float)
     external fun nativeCycleErsMode()
@@ -27,142 +31,78 @@ class MainActivity : AppCompatActivity() {
     external fun nativeSelectCompound(compound: Int)
     external fun nativeStartSession(mode: Int)
     external fun nativeResetCar()
-    external fun nativeSnapshot(): FloatArray
-    external fun nativeTrackGeometry(): FloatArray
     external fun nativeShiftUp()
     external fun nativeShiftDown()
     external fun nativeSetManualGearbox(manual: Boolean)
+    external fun nativeSnapshot(): FloatArray
+    external fun nativeTrackGeometry(): FloatArray
 
-    private var glMode = false
-    private var resumed = false
-    private var container: FrameLayout? = null
-    private var controller: GameController? = null
-    private var glView: GameGLSurfaceView? = null
-    private var hudView: HudOverlayView? = null
-    private var legacyView: GameView? = null
-
-    companion object {
-        init {
-            System.loadLibrary("rust_core")
-        }
-    }
+    external fun nativeStartWeekend(session: Int, circuit: Int, distanceMode: Int)
+    external fun nativeSetSetup(setup: FloatArray)
+    external fun nativeSetWeatherRain(rain: Float)
+    external fun nativeTriggerFlag(flag: Int, duration: Float)
+    external fun nativeSkipQualiSegment()
+    external fun nativeFinishSessionNow()
+    external fun nativeTogglePitRequest()
+    external fun nativeTogglePitLimiter()
+    external fun nativeToggleWingRepair()
+    external fun nativeSelectNextCompound(compound: Int)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        appAssets = assets
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        hideSystemBars()
-
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val reqGl = am.deviceConfigurationInfo.reqGlEsVersion
-        glMode = reqGl >= 0x30000
-
-        if (glMode) {
-            val c = GameController(this)
-            c.graphicsPreset = GraphicsPreset.ULTRA
-            controller = c
-
-            val root = FrameLayout(this)
-            container = root
-
-            val gl = GameGLSurfaceView(this, c, c.graphicsPreset)
-            glView = gl
-            root.addView(gl, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            ))
-
-            val hud = HudOverlayView(this, c) { preset -> swapGraphicsPreset(preset) }
-            hudView = hud
-            root.addView(hud, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            ))
-
-            setContentView(root)
-        } else {
-            // Pre-ES3 GPU fallback: keep the original Canvas renderer.
-            val legacy = GameView(this)
-            legacyView = legacy
-            setContentView(legacy)
-        }
-    }
-
-    private fun swapGraphicsPreset(preset: GraphicsPreset) {
-        val c = controller ?: return
-        val root = container ?: return
-        val old = glView
-        val oldIndex = if (old != null) root.indexOfChild(old) else -1
-        if (old != null) {
-            try {
-                old.onPause()
-            } catch (_: Throwable) {
-            }
-            root.removeView(old)
-        }
-        val gl = GameGLSurfaceView(this, c, preset)
-        glView = gl
-        val params = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        )
-        root.addView(gl, if (oldIndex >= 0) oldIndex else 0, params)
-        hudView?.bringToFront()
-        if (resumed) gl.onResume()
-    }
-
-    private fun hideSystemBars() {
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller = GameController(this)
+        renderer = GameRenderer(controller)
+        glView = GameGLSurfaceView(this, controller, renderer)
+        hud = HudOverlayView(this, controller, renderer)
+        val root = FrameLayout(this)
+        root.addView(glView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        root.addView(hud, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        setContentView(root)
+        hud.requestFocus()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+        if (hasFocus) hideSystemUi()
+    }
+
+    private fun hideSystemUi() {
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = lp
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        hideSystemBars()
-        resumed = true
-        if (glMode) {
-            controller?.onHostResume()
-            glView?.onResume()
-            hudView?.onHostResume()
-        } else {
-            legacyView?.onHostResume()
-        }
+        appAssets = assets
+        glView.onResume()
+        controller.onResume()
+        hideSystemUi()
     }
 
     override fun onPause() {
-        resumed = false
-        if (glMode) {
-            hudView?.onHostPause()
-            glView?.onPause()
-            controller?.onHostPause()
-        } else {
-            legacyView?.onHostPause()
-        }
+        controller.onPause()
+        glView.onPause()
         super.onPause()
     }
 
     override fun onDestroy() {
-        if (glMode) {
-            controller?.release()
-            controller = null
-        }
+        controller.release()
         super.onDestroy()
-    }
-
-    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-    override fun onBackPressed() {
-        if (glMode) {
-            if (hudView?.handleBack() == true) return
-        } else if (legacyView?.handleBack() == true) {
-            return
-        }
-        super.onBackPressed()
     }
 }

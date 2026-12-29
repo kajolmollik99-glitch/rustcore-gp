@@ -48,6 +48,7 @@ jobs:
 
         mkdir -p /tmp/gw
         cd /tmp/gw
+        touch settings.gradle
         gradle wrapper --gradle-version 8.4
         cp -r gradle gradlew "$GITHUB_WORKSPACE/android-app/"
         chmod +x "$GITHUB_WORKSPACE/android-app/gradlew"

@@ -7,7 +7,8 @@ pub unsafe extern "C" fn Java_com_example_rusthello_MainActivity_helloFromRust(
 ) -> *mut c_void {
     type NewStringUTF_t = unsafe extern "system" fn(env: *mut c_void, utf: *const c_char) -> *mut c_void;
     let jni_interface = *env as *const *const c_void;
-    let new_string_utf_ptr = *jni_interface.add(211) as *const c_void;
+    // NewStringUTF is entry 167 in the JNINativeInterface function table.
+    let new_string_utf_ptr = *jni_interface.add(167) as *const c_void;
     let new_string_utf: NewStringUTF_t = std::mem::transmute(new_string_utf_ptr);
 
     let s = c"Hello from Rust";

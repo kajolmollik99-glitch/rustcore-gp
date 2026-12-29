@@ -28,10 +28,10 @@ jobs:
         NDK_DIR=$(ls -d $ANDROID_ROOT/ndk/* | sort -V | tail -n 1)
         HOST_TAG="linux-x86_64"
         CLANG_BIN=$(ls $NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android*-clang | head -n 1)
-        
+
         echo "Using NDK dir: $NDK_DIR"
         echo "Using Clang: $CLANG_BIN"
-        
+
         mkdir -p .cargo
         cat << EOF > .cargo/config.toml
         [target.aarch64-linux-android]
@@ -41,13 +41,19 @@ jobs:
         cd rust-core
         cargo build --release --target aarch64-linux-android
 
-    - name: Prepare jniLibs, generate Gradle wrapper, and build APK
+    - name: Prepare jniLibs and build APK with Gradle 8.4 wrapper
       run: |
         mkdir -p android-app/app/src/main/jniLibs/arm64-v8a
         cp rust-core/target/aarch64-linux-android/release/librust_core.so android-app/app/src/main/jniLibs/arm64-v8a/
-        cd android-app
+
+        mkdir -p /tmp/gw
+        cd /tmp/gw
         gradle wrapper --gradle-version 8.4
-        ./gradlew assembleDebug
+        cp -r gradle gradlew "$GITHUB_WORKSPACE/android-app/"
+        chmod +x "$GITHUB_WORKSPACE/android-app/gradlew"
+
+        cd "$GITHUB_WORKSPACE/android-app"
+        ./gradlew assembleDebug --no-daemon
 
     - name: Upload APK artifact
       uses: actions/upload-artifact@v4

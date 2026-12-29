@@ -3,8 +3,7 @@ name: Build APK
 on:
   push:
     branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -42,11 +41,12 @@ jobs:
         cd rust-core
         cargo build --release --target aarch64-linux-android
 
-    - name: Prepare jniLibs and build APK
+    - name: Prepare jniLibs, generate Gradle wrapper, and build APK
       run: |
         mkdir -p android-app/app/src/main/jniLibs/arm64-v8a
         cp rust-core/target/aarch64-linux-android/release/librust_core.so android-app/app/src/main/jniLibs/arm64-v8a/
         cd android-app
+        gradle wrapper --gradle-version 8.4
         ./gradlew assembleDebug
 
     - name: Upload APK artifact

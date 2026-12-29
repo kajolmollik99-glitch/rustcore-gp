@@ -1,0 +1,8 @@
+[config]
+
+name="RustCorePlugin"
+binary_type="local"
+binary="bin/debug/RustCorePlugin-debug.aar"
+
+[dependencies]
+dependencies=[]

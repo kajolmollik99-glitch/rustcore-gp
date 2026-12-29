@@ -1,0 +1,161 @@
+name: Build Godot APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v5
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+
+    - name: Install Rust target aarch64-linux-android
+      run: rustup target add aarch64-linux-android
+
+    - name: Cache Cargo
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          rust-core/target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('rust-core/Cargo.lock') }}
+        restore-keys: ${{ runner.os }}-cargo-
+
+    - name: Cache Gradle
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: ${{ runner.os }}-gradle-${{ hashFiles('godot-plugin/**/*.gradle*', 'android-app/gradle/wrapper/gradle-wrapper.properties') }}
+        restore-keys: ${{ runner.os }}-gradle-
+
+    - name: Test and build Rust core with dynamic NDK detection
+      run: |
+        ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+        NDK_DIR=$(ls -d $ANDROID_ROOT/ndk/* | sort -V | tail -n 1)
+        HOST_TAG="linux-x86_64"
+        CLANG_BIN=$(ls $NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android*-clang | head -n 1)
+
+        echo "Using NDK dir: $NDK_DIR"
+        echo "Using Clang: $CLANG_BIN"
+
+        mkdir -p .cargo
+        cat << EOF > .cargo/config.toml
+        [target.aarch64-linux-android]
+        linker = "$CLANG_BIN"
+        EOF
+
+        cd rust-core
+        cargo test
+        cargo build --release --target aarch64-linux-android
+
+    - name: Generate deterministic 3D/audio assets for Godot
+      run: |
+        python3 --version
+        python3 tools/gen_assets.py --out godot-app --jobs 4
+        python3 tools/gen_assets.py --verify --out godot-app
+
+    - name: Download and setup Godot 4.3 stable & Export Templates
+      run: |
+        GODOT_VERSION="4.3-stable"
+        wget https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip
+        wget https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz
+
+        unzip Godot_v${GODOT_VERSION}_linux.x86_64.zip
+        mv Godot_v${GODOT_VERSION}_linux.x86_64 /usr/local/bin/godot
+
+        mkdir -p ~/.local/share/godot/export_templates/${GODOT_VERSION}
+        unzip Godot_v${GODOT_VERSION}_export_templates.tpz
+        # Godot export templates zip extracts templates/ into templates/ folder or similar
+        if [ -d "templates" ]; then
+          mv templates/* ~/.local/share/godot/export_templates/${GODOT_VERSION}/
+        else
+          # if unpacked directly or under another structure
+          mv *templates* ~/.local/share/godot/export_templates/${GODOT_VERSION}/ || true
+        end
+
+    - name: Install Godot Android Build Template & Compile Plugin AAR
+      run: |
+        godot --headless --path godot-app --install-android-build-template
+
+        mkdir -p godot-plugin/libs
+        if [ -f "godot-app/android/build/libs/godot-lib.aar" ]; then
+          cp godot-app/android/build/libs/godot-lib.aar godot-plugin/libs/
+        else
+          # Find godot-lib.aar anywhere in android build folder
+          find godot-app/android/build -name "godot-lib.aar" -exec cp {} godot-plugin/libs/ \;
+        fi
+
+        # Copy gradlew & gradle wrapper from android-app
+        cp android-app/gradlew godot-plugin/
+        cp -r android-app/gradle godot-plugin/
+
+        # Copy librust_core.so into plugin jniLibs
+        mkdir -p godot-plugin/src/main/jniLibs/arm64-v8a
+        cp rust-core/target/aarch64-linux-android/release/librust_core.so godot-plugin/src/main/jniLibs/arm64-v8a/
+
+        # Build plugin AAR
+        cd godot-plugin
+        chmod +x gradlew
+        ./gradlew assembleDebug --no-daemon
+
+        # Copy AAR to godot-app addons and android plugins
+        cd ..
+        mkdir -p godot-app/addons/rust_core/bin/debug
+        mkdir -p godot-app/android/plugins
+
+        find godot-plugin/build/outputs/aar -name "*.aar" -exec cp {} godot-app/addons/rust_core/bin/debug/RustCorePlugin-debug.aar \;
+        cp godot-app/addons/rust_core/bin/debug/RustCorePlugin-debug.aar godot-app/android/plugins/rust_core.aar
+
+    - name: Export Godot Debug APK
+      run: |
+        godot --headless --path godot-app --export-debug "Android" ../rustcore-gp-godot-debug.apk
+
+    - name: Report APK and asset breakdown
+      run: |
+        APK="rustcore-gp-godot-debug.apk"
+        ls -lh "$APK"
+        python3 - <<'PY'
+        import subprocess, collections
+        apk = "rustcore-gp-godot-debug.apk"
+        try:
+            out = subprocess.check_output(["unzip", "-l", apk], text=True)
+            buckets = collections.OrderedDict()
+            total = 0
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[0].isdigit():
+                    size = int(parts[0]); name = parts[-1]
+                    total += size
+                    if name.startswith("assets/models/"): key = "assets/models"
+                    elif name.startswith("assets/textures/"): key = "assets/textures"
+                    elif name.startswith("assets/audio/"): key = "assets/audio"
+                    elif name.startswith("assets/"): key = "assets (other)"
+                    elif name.startswith("lib/"): key = "lib"
+                    elif name.endswith(".dex"): key = "dex"
+                    else: key = "other"
+                    b = buckets.setdefault(key, [0, 0]); b[0] += 1; b[1] += size
+            print("APK uncompressed payload: %.2f MB" % (total / 1048576.0))
+            for k, (n, sz) in buckets.items():
+                print("  %-28s %4d files  %8.2f MB" % (k, n, sz / 1048576.0))
+        except Exception as e:
+            print("Error parsing APK zip listing:", e)
+        PY
+
+    - name: Upload Godot APK artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: rustcore-gp-godot-debug
+        path: rustcore-gp-godot-debug.apk

@@ -1,10 +1,13 @@
 # RustCore GP — Android + Rust F1-style Racing Game
 
-A lightweight 2.5D top-down open-wheel racing game for ARM64 Android. The Rust
-core owns the full simulation (fixed-timestep vehicle physics, circuit, AI, race
-logic and timing) behind a plain JNI `float[]` snapshot API with zero external
-crates. The Kotlin frontend renders the track, vector cars and an F1-style HUD
-using hardware-accelerated Canvas + `Choreographer` at up to 60 FPS.
+A high-end 2.5D top-down open-wheel racing game for ARM64 Android. The Rust core
+owns the full simulation (fixed-timestep vehicle physics, circuit, AI, race logic
+and timing) behind a plain JNI `float[]` snapshot API with zero external crates.
+The Kotlin frontend renders the scene with OpenGL ES 3.0 — metallic-roughness
+PBR-style shading, real-time shadow mapping, procedural textures, detailed F1
+meshes, particle/heat sprites and a 120 Hz target — with an original Canvas
+fallback for pre-ES3 GPUs. All assets are generated on-device; no binary art or
+audio files are shipped.
 
 ## Game modes & features
 
@@ -38,8 +41,43 @@ using hardware-accelerated Canvas + `Choreographer` at up to 60 FPS.
 - **DRS:** tap the DRS panel to arm/disarm; indicator turns cyan when open.
 - **Gearbox:** manual shift `-` / `+` buttons appear when Manual is selected.
 - **Pause / Pit Menu:** top-right pause button or system Back. Select session
-  mode, tyre compound, automatic/manual gearbox, touch/tilt steering, reset the
-  car on track, restart, or resume.
+  mode, tyre compound, automatic/manual gearbox, touch/tilt steering, graphics
+  preset (ULTRA / BALANCED), reset the car on track, restart, or resume.
+
+## Rendering, audio & presets
+
+- **Frame pacing:** the GL renderer owns stepping, feeding Rust exact fixed
+  1/60 s ticks (accumulator, max 4 substeps) and interpolating car poses, wheel
+  spin, DRS flap, camera and all transforms with the leftover frame alpha. The
+  HUD and simulation are decoupled; visuals target up to 120 Hz.
+- **Shading:** GLSL ES 3.00 metallic-roughness approximation with GGX NDF,
+  Schlick Fresnel, Smith geometry, hemisphere sky/ground irradiance and a
+  procedural horizon/sun reflection band for paint, helmet/visor and halo,
+  finished with filmic tone mapping and gamma.
+- **Shadows:** depth-only 2048² (ULTRA) / 1024² (BALANCED) directional sun
+  shadow map following the player with a texel-snapped orthographic frustum and
+  3×3 PCF filtering on track, kerbs, barriers and all cars.
+- **Procedural materials:** on-device 1024² mipmapped albedo + normal/roughness
+  maps for asphalt (aggregate, rubbered racing line, paving seams), gravel
+  pebbles, mowed grass, scuffed red/white kerbs, plus a 128² twill carbon weave;
+  anisotropic filtering up to 8× when `GL_EXT_texture_filter_anisotropic` exists.
+- **Geometry:** curvature-adaptive spline tessellation for road/kerbs/runoff/
+  barriers, surface markings, and 3D open-wheel cars with sculpted floor and
+  venturi tunnels, multi-element wings, wishbones, brake ducts, halo, helmet
+  visor, animated DRS flap, spinning rims and compound-coloured sidewall rings.
+- **Effects:** rain-light and exhaust glow sprites, animated heat-shimmer
+  ribbon, titanium skid-block spark pool, glowing brake discs; all GPU buffers
+  and pooled particle/sprite storage are pre-allocated (no per-frame VBOs).
+- **Audio:** 48 kHz stereo `AudioTrack` synth on an urgent-audio thread: V6
+  hybrid engine harmonics, turbo whistle, gearshift cuts, limiter flutter, ERS/
+  DRS whine, kerb rumble, lock-up scrub, gravel crunch and wind, plus five rival
+  engines with distance attenuation, stereo pan and Doppler pitch.
+- **Presets:** `ULTRA` renders at full native resolution capped at a 1220p short
+  side with 4× MSAA (2×/off fallback), 2048² shadows and 8× anisotropy;
+  `BALANCED` uses 0.85× render scale, 2× MSAA, 1024² shadows and 4× anisotropy.
+  The menu selection recreates the GL surface with the shared simulation state.
+- **Display:** requests the highest supported display mode up to 120 Hz and
+  passes the target rate to `Surface.setFrameRate` on Android 11+.
 
 ## Project layout
 
@@ -52,11 +90,19 @@ rust-core/
   src/lib.rs       panic-safe plain JNI exports (kept starter greeting API + game API)
 android-app/
   app/src/main/java/com/example/rusthello/
-    MainActivity.kt   fullscreen landscape host + JNI declarations
-    GameView.kt       Choreographer loop, input, camera, HUD, pit/finish menus
-    TrackData.kt      parses nativeTrackGeometry() primitives
-    TrackArt.kt       cached offscreen vector track bitmap
-    CarArt.kt         vector open-wheel car silhouettes and liveries
+    MainActivity.kt       fullscreen landscape host, JNI declarations, GL/HUD host + fallback
+    GameController.kt     shared simulation stepping, interpolation snapshots, input/preset/audio bridge
+    GameGLSurfaceView.kt  ES3 surface, MSAA config fallback, render scale, 120 Hz mode/frame-rate request
+    GameRenderer.kt       shadow pass, PBR pass, camera, sprites/particles, interpolation
+    HudOverlayView.kt     Choreographer-driven HUD, touch controls, pit/finish menus
+    Shaders.kt            GLSL ES 3.00 main/shadow/sprite programs + compile helpers
+    MeshBuilder.kt        adaptive track meshes, detailed F1 car/wheel meshes, VAO/VBO/IBO upload
+    TextureAtlas.kt       procedural 1024² albedo/normal-roughness maps and 128² carbon
+    AudioEngine.kt        48 kHz stereo procedural engine/tyre/rival synth
+    GameView.kt           legacy Canvas renderer fallback for pre-ES3 devices (with HUD/menus)
+    TrackData.kt          parses nativeTrackGeometry() primitives
+    TrackArt.kt           cached offscreen vector track bitmap (legacy fallback)
+    CarArt.kt             vector open-wheel car silhouettes and liveries (legacy fallback)
 .github/workflows/build-apk.yml  cargo test, NDK build, Gradle debug APK
 ```
 
@@ -66,13 +112,14 @@ android-app/
 `greetFromRust`, `addFromRust` plus:
 
 - `nativeStep(dt: Float)` — clamps frame delta to 50 ms and runs fixed 1/60 s
-  physics substeps (max 4).
+  physics substeps (max 4); the GL controller passes exact 1/60 s steps and owns
+  frame interpolation itself.
 - `nativeSetInputs(throttle, brake, steer)` — normalised driver inputs.
 - `nativeSnapshot(): FloatArray` — 88-float flat state: 48 player/session header
   fields (pose, speed, gear, RPM, ERS, DRS, tyres, lap/sectors/delta, position,
   lights, phase, surface, inputs, flags) + 5 rivals × 8 fields.
 - `nativeTrackGeometry(): FloatArray` — header, centerline points, racing-line
-  offsets and kerb flags for the Canvas renderer.
+  offsets and kerb flags for the GL/Canvas renderers.
 - `nativeStartSession(mode)` (`0` Time Trial / `1` Quick Race),
   `nativeCycleErsMode()`, `nativeToggleDrs()`, `nativeSelectCompound(0|1|2)`,
   `nativeShiftUp()`, `nativeShiftDown()`, `nativeSetManualGearbox(manual)`,

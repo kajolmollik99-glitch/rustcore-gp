@@ -1,8 +1,12 @@
 package com.example.rusthello
 
+import android.app.ActivityManager
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.os.Bundle
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -29,7 +33,13 @@ class MainActivity : AppCompatActivity() {
     external fun nativeShiftDown()
     external fun nativeSetManualGearbox(manual: Boolean)
 
-    private lateinit var gameView: GameView
+    private var glMode = false
+    private var resumed = false
+    private var container: FrameLayout? = null
+    private var controller: GameController? = null
+    private var glView: GameGLSurfaceView? = null
+    private var hudView: HudOverlayView? = null
+    private var legacyView: GameView? = null
 
     companion object {
         init {
@@ -43,8 +53,63 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
-        gameView = GameView(this)
-        setContentView(gameView)
+
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val reqGl = am.deviceConfigurationInfo.reqGlEsVersion
+        glMode = reqGl >= 0x30000
+
+        if (glMode) {
+            val c = GameController(this)
+            c.graphicsPreset = GraphicsPreset.ULTRA
+            controller = c
+
+            val root = FrameLayout(this)
+            container = root
+
+            val gl = GameGLSurfaceView(this, c, c.graphicsPreset)
+            glView = gl
+            root.addView(gl, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+
+            val hud = HudOverlayView(this, c) { preset -> swapGraphicsPreset(preset) }
+            hudView = hud
+            root.addView(hud, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+
+            setContentView(root)
+        } else {
+            // Pre-ES3 GPU fallback: keep the original Canvas renderer.
+            val legacy = GameView(this)
+            legacyView = legacy
+            setContentView(legacy)
+        }
+    }
+
+    private fun swapGraphicsPreset(preset: GraphicsPreset) {
+        val c = controller ?: return
+        val root = container ?: return
+        val old = glView
+        val oldIndex = if (old != null) root.indexOfChild(old) else -1
+        if (old != null) {
+            try {
+                old.onPause()
+            } catch (_: Throwable) {
+            }
+            root.removeView(old)
+        }
+        val gl = GameGLSurfaceView(this, c, preset)
+        glView = gl
+        val params = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        root.addView(gl, if (oldIndex >= 0) oldIndex else 0, params)
+        hudView?.bringToFront()
+        if (resumed) gl.onResume()
     }
 
     private fun hideSystemBars() {
@@ -61,17 +126,43 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
-        if (::gameView.isInitialized) gameView.onHostResume()
+        resumed = true
+        if (glMode) {
+            controller?.onHostResume()
+            glView?.onResume()
+            hudView?.onHostResume()
+        } else {
+            legacyView?.onHostResume()
+        }
     }
 
     override fun onPause() {
-        if (::gameView.isInitialized) gameView.onHostPause()
+        resumed = false
+        if (glMode) {
+            hudView?.onHostPause()
+            glView?.onPause()
+            controller?.onHostPause()
+        } else {
+            legacyView?.onHostPause()
+        }
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (glMode) {
+            controller?.release()
+            controller = null
+        }
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (::gameView.isInitialized && gameView.handleBack()) return
+        if (glMode) {
+            if (hudView?.handleBack() == true) return
+        } else if (legacyView?.handleBack() == true) {
+            return
+        }
         super.onBackPressed()
     }
 }

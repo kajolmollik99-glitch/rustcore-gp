@@ -84,7 +84,7 @@ jobs:
         else
           # if unpacked directly or under another structure
           mv *templates* ~/.local/share/godot/export_templates/${GODOT_VERSION}/ || true
-        end
+        fi
 
     - name: Install Godot Android Build Template & Compile Plugin AAR
       run: |

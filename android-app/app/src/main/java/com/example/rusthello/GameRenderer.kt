@@ -25,6 +25,21 @@ import kotlin.math.tan
 private const val SHADOW_SIZE = 2048
 private const val MAX_POINT_LIGHTS = 8
 private const val PI_F = 3.141592653589793f
+private const val GL_RGBA16F_EXT = 0x881A
+private const val GL_RGB16F_EXT = 0x881B
+private const val GL_HALF_FLOAT_EXT = 0x140B
+private const val GL_RGB10_A2_EXT = 0x8059
+private const val GL_UNSIGNED_INT_2_10_10_10_REV_EXT = 0x8368
+private const val ENV_MAP_SIZE = 256
+
+/** Offscreen color(+optional depth) render target. */
+private class FboTarget(
+    var fbo: Int = 0,
+    var tex: Int = 0,
+    var depth: Int = 0,
+    var w: Int = 0,
+    var h: Int = 0
+)
 
 /** GPU vertex/index buffers for one GLB primitive. */
 private class GlPrim(
@@ -136,6 +151,10 @@ class GameRenderer(private val controller: GameController) : GLSurfaceView.Rende
     private var skyProg = 0
     private var depthProg = 0
     private var fxProg = 0
+    private var bloomExtractProg = 0
+    private var bloomDownProg = 0
+    private var bloomBlurProg = 0
+    private var compositeProg = 0
     private var shadowFbo = 0
     private var shadowTex = 0
     private var emptyVao = 0
@@ -145,6 +164,47 @@ class GameRenderer(private val controller: GameController) : GLSurfaceView.Rende
     private val uSky = HashMap<String, Int>()
     private val uDepth = HashMap<String, Int>()
     private val uFx = HashMap<String, Int>()
+    private val uExtract = HashMap<String, Int>()
+    private val uDown = HashMap<String, Int>()
+    private val uBlur = HashMap<String, Int>()
+    private val uComposite = HashMap<String, Int>()
+
+    // Render targets: HDR main scene, half-res planar reflection, bloom pyramid.
+    private val sceneTarget = FboTarget()
+    private val reflTarget = FboTarget()
+    private val bloomA = FboTarget()
+    private val bloomB = FboTarget()
+    private val quarterA = FboTarget()
+    private val quarterB = FboTarget()
+    private var targetInternalFmt = GLES30.GL_RGBA8
+    private var targetFormat = GLES30.GL_RGBA
+    private var targetType = GLES30.GL_UNSIGNED_BYTE
+    private var targetSupportsHdr = false
+    private var targetsReady = false
+
+    // Quality preset: HIGH = 0.5x reflection + 2-level bloom; BALANCED = 0.35x + 1-level bloom.
+    private var qualityPreset = "HIGH"
+    private var reflectionScale = 0.5f
+    private var bloomLevels = 2
+    fun setQualityPreset(name: String) {
+        val n = name.uppercase()
+        if (n == "BALANCED") {
+            qualityPreset = "BALANCED"
+            reflectionScale = 0.35f
+            bloomLevels = 1
+        } else {
+            qualityPreset = "HIGH"
+            reflectionScale = 0.5f
+            bloomLevels = 2
+        }
+        targetsReady = false
+    }
+
+    // Environment cubemap
+    private var envMapTex = 0
+    private var envMapCircuit = ""
+    private var envMapMaxLod = 0f
+    private val envTint = floatArrayOf(1f, 1f, 1f)
 
     // Resources
     private var f1Model: GlModel? = null
@@ -182,6 +242,14 @@ class GameRenderer(private val controller: GameController) : GLSurfaceView.Rende
     private var viewProj = FloatArray(16)
     private var invViewProj = FloatArray(16)
     private var lightSpace = FloatArray(16)
+    private val reflView = FloatArray(16)
+    private val reflViewProj = FloatArray(16)
+    private val invReflViewProj = FloatArray(16)
+    private val reflCamPos = FloatArray(3)
+    private val clipPlaneMain = floatArrayOf(0f, 1f, 0f, 0f)
+    private val reflClipPlane = FloatArray(4)
+    private val mirrorM = FloatArray(16)
+    private var roadPlaneY = 0f
 
     // Interpolated per-car state
     private val carWorld = Array(20) { FloatArray(3) }
@@ -227,283 +295,6 @@ class GameRenderer(private val controller: GameController) : GLSurfaceView.Rende
     }
 
     // ------------------------------------------------------------------
-    // Shaders
-    // ------------------------------------------------------------------
-    private val pbrVert = """#version 300 es
-precision highp float;
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aNormal;
-layout(location=2) in vec2 aUv;
-uniform mat4 uModel;
-uniform mat4 uViewProj;
-uniform mat4 uLightSpace;
-out vec3 vWorldPos;
-out vec3 vNormal;
-out vec2 vUv;
-out vec4 vShadow;
-void main() {
-    vec4 wp = uModel * vec4(aPos, 1.0);
-    vWorldPos = wp.xyz;
-    mat3 nm = mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz);
-    vNormal = normalize(nm * aNormal);
-    vUv = aUv;
-    vShadow = uLightSpace * wp;
-    gl_Position = uViewProj * wp;
-}
-"""
-
-    private val pbrFrag = """#version 300 es
-precision highp float;
-in vec3 vWorldPos;
-in vec3 vNormal;
-in vec2 vUv;
-in vec4 vShadow;
-uniform sampler2D uAlbedoTex;
-uniform sampler2D uNormalTex;
-uniform sampler2D uRoughTex;
-uniform sampler2D uShadowMap;
-uniform int uTexMode; // 0 none, 1 full PBR texture set, 2 albedo only
-uniform vec3 uBaseColor;
-uniform float uMetallic;
-uniform float uRoughness;
-uniform vec3 uEmissive;
-uniform vec3 uCamPos;
-uniform vec3 uSunDir;
-uniform vec3 uSunColor;
-uniform vec3 uAmbient;
-uniform float uWetness;
-uniform float uRain;
-uniform float uFogDensity;
-uniform vec3 uFogColor;
-uniform vec4 uLights[8];
-uniform vec3 uLightColor[8];
-uniform int uNumLights;
-uniform float uNight;
-uniform float uHeadlight;
-uniform vec3 uPlayerPos;
-uniform vec3 uPlayerFwd;
-uniform float uAlpha;
-uniform float uShadowStrength;
-uniform float uKeel; // extra wetness brightness delta for tunnel etc.
-out vec4 fragColor;
-
-const float PI = 3.14159265359;
-
-float shadowFactor(vec4 sc) {
-    vec3 p = sc.xyz / sc.w;
-    p = p * 0.5 + 0.5;
-    if (p.x < 0.002 || p.x > 0.998 || p.y < 0.002 || p.y > 0.998 || p.z > 1.0) return 1.0;
-    float bias = 0.0018;
-    vec2 texel = vec2(1.0 / 2048.0);
-    float acc = 0.0;
-    for (int x = -1; x <= 1; x++) {
-        for (int y = -1; y <= 1; y++) {
-            float d = texture(uShadowMap, p.xy + vec2(float(x), float(y)) * texel * 1.6).r;
-            acc += (p.z - bias <= d) ? 1.0 : 0.0;
-        }
-    }
-    return acc / 9.0;
-}
-
-float ggx(vec3 N, vec3 V, vec3 L, float rough, vec3 F0) {
-    vec3 H = normalize(V + L);
-    float NdotH = max(dot(N, H), 0.0);
-    float NdotL = max(dot(N, L), 0.0);
-    float NdotV = max(dot(N, V), 0.001);
-    float a = rough * rough;
-    float a2 = a * a;
-    float d = (NdotH * NdotH * (a2 - 1.0) + 1.0);
-    float D = a2 / (PI * d * d + 1e-5);
-    float k = (rough + 1.0);
-    k = k * k / 8.0;
-    float G = (NdotL / (NdotL * (1.0 - k) + k + 1e-5)) * (NdotV / (NdotV * (1.0 - k) + k + 1e-5));
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
-    return max(dot(N, L), 0.0) * (D * G * max(dot(F, vec3(1.0)) / 3.0, 0.0) * 1.6);
-}
-
-vec3 shade(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float rough, float metal, vec3 F0) {
-    float NdotL = max(dot(N, L), 0.0);
-    if (NdotL <= 0.0) return vec3(0.0);
-    vec3 diff = albedo * (1.0 - metal) / PI;
-    float spec = ggx(N, V, L, rough, F0);
-    return radiance * NdotL * (diff + F0 * spec);
-}
-
-void main() {
-    vec3 albedo = uBaseColor;
-    float rough = uRoughness;
-    float metal = uMetallic;
-    vec3 N = normalize(vNormal);
-    vec3 T = normalize(cross(N, vec3(0.0, 1.0, 0.0) + vec3(0.001, 0.0, 0.0)));
-    vec3 B = cross(N, T);
-    if (uTexMode == 1) {
-        albedo *= texture(uAlbedoTex, vUv).rgb;
-        rough *= clamp(texture(uRoughTex, vUv).r, 0.05, 1.0);
-        vec3 nm = texture(uNormalTex, vUv).xyz * 2.0 - 1.0;
-        N = normalize(N + (T * nm.x + B * nm.y) * 0.45);
-    } else if (uTexMode == 2) {
-        albedo *= texture(uAlbedoTex, vUv).rgb;
-    }
-    if (uNight > 0.5) {
-        albedo *= (0.86 + 0.14 * uNight);
-    }
-    float wet = clamp(uWetness, 0.0, 1.0);
-    albedo *= mix(1.0, 0.70, wet);
-    rough = mix(rough, max(0.08, rough * 0.30), wet * 0.85);
-    rough = clamp(rough, 0.045, 1.0);
-
-    vec3 V = normalize(uCamPos - vWorldPos);
-    vec3 F0 = mix(vec3(0.04), albedo, metal);
-    vec3 L = normalize(uSunDir);
-    float sh = mix(1.0, shadowFactor(vShadow), uShadowStrength);
-    vec3 color = shade(N, V, L, uSunColor * sh, albedo, rough, metal, F0);
-    // Hemisphere ambient
-    float hemi = 0.5 + 0.5 * N.y;
-    vec3 amb = mix(uAmbient * 0.55, uAmbient * 1.15, hemi);
-    color += albedo * (1.0 - metal) * amb;
-    vec3 R = reflect(-V, N);
-    color += (uAmbient * 0.35) * metal * (0.2 + 0.8 * pow(max(dot(R, N), 0.0), 2.0)) * F0;
-
-    // Point lights (floodlights, tunnel lamps, player headlight).
-    vec3 pl = vec3(0.0);
-    for (int i = 0; i < 8; i++) {
-        if (i >= uNumLights) break;
-        vec3 lp = uLights[i].xyz;
-        float range = uLights[i].w;
-        vec3 toL = lp - vWorldPos;
-        float dist = length(toL);
-        if (dist > range) continue;
-        vec3 Lp = toL / max(dist, 0.001);
-        float atten = pow(clamp(1.0 - dist / range, 0.0, 1.0), 1.8);
-        if (i == uNumLights - 1 && uHeadlight > 0.0) {
-            float cone = smoothstep(0.55, 0.92, dot(-Lp, normalize(uPlayerFwd)));
-            atten *= mix(0.25, 1.0, cone) * uHeadlight;
-        }
-        vec3 lc = uLightColor[i];
-        color += shade(N, V, Lp, lc * atten * 1.35, albedo, rough, metal, F0);
-        pl += lc * atten;
-    }
-    color += uEmissive * (1.0 + 2.2 * uNight);
-
-    // Fine grain rain sheen along silhouette.
-    if (uRain > 0.02) {
-        float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-        color += vec3(0.55, 0.62, 0.70) * rim * uRain * 0.10;
-    }
-
-    float distCam = length(uCamPos - vWorldPos);
-    float fog = 1.0 - exp(-distCam * uFogDensity);
-    fog = clamp(fog, 0.0, 0.92);
-    color = mix(color, uFogColor, fog);
-    color = color / (color + vec3(1.0)) * 1.12;
-    color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-    fragColor = vec4(color, uAlpha);
-}
-"""
-
-    private val skyVert = """#version 300 es
-precision highp float;
-out vec2 vNdc;
-void main() {
-    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
-    vNdc = p;
-    gl_Position = vec4(p, 1.0, 1.0);
-}
-"""
-
-    private val skyFrag = """#version 300 es
-precision highp float;
-in vec2 vNdc;
-out vec4 fragColor;
-uniform mat4 uInvViewProj;
-uniform vec3 uCamPos;
-uniform vec3 uSunDir;
-uniform vec3 uSunColor;
-uniform vec3 uSkyTop;
-uniform vec3 uSkyHorizon;
-uniform vec3 uFogColor;
-uniform float uNight;
-uniform float uRain;
-void main() {
-    vec4 far = uInvViewProj * vec4(vNdc, 1.0, 1.0);
-    vec3 dir = normalize(far.xyz / far.w - uCamPos);
-    float h = clamp(dir.y, -0.20, 1.0);
-    float t = pow(clamp(h * 1.15 + 0.05, 0.0, 1.0), 0.55);
-    vec3 col = mix(uSkyHorizon, uSkyTop, t);
-    if (h < 0.0) col = mix(uSkyHorizon, uFogColor, clamp(-h * 4.0, 0.0, 1.0));
-    // Sun / moon glow and disc
-    float sd = max(dot(dir, normalize(uSunDir)), 0.0);
-    col += uSunColor * (pow(sd, 520.0) * 5.0 + pow(sd, 18.0) * 0.22);
-    if (uNight > 0.5) {
-        vec3 g = floor(dir * 210.0);
-        float star = fract(sin(dot(g, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-        float glow = step(0.9972, star) * smoothstep(0.02, 0.30, dir.y);
-        col += vec3(0.85, 0.92, 1.0) * glow * uNight * (0.55 + 0.45 * sin(star * 80.0));
-    }
-    // Soft cloud bands
-    float c = sin(dir.x * 9.0 + dir.z * 5.0) * 0.5 + 0.5;
-    c *= sin(dir.z * 14.0 - dir.x * 4.0) * 0.5 + 0.5;
-    col = mix(col, col * 1.12 + 0.04, c * 0.25 * (1.0 - uNight));
-    // Rain overcast desaturation
-    float lum = dot(col, vec3(0.299, 0.587, 0.114));
-    col = mix(col, vec3(lum) * vec3(0.72, 0.76, 0.82), uRain * 0.62);
-    col += (sin(dir.x * 141.0 + dir.y * 93.0) * sin(dir.z * 117.0)) * 0.008 * uRain;
-    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-}
-"""
-
-    private val depthVert = """#version 300 es
-precision highp float;
-layout(location=0) in vec3 aPos;
-uniform mat4 uModel;
-uniform mat4 uLightSpace;
-void main() {
-    gl_Position = uLightSpace * uModel * vec4(aPos, 1.0);
-}
-"""
-
-    private val depthFrag = """#version 300 es
-precision highp float;
-void main() {
-    vec4 c = vec4(gl_FragCoord.z, gl_FragCoord.z, gl_FragCoord.z, 1.0);
-    gl_FragDepth = gl_FragCoord.z;
-}
-"""
-    // Unused variable guard for some GLES drivers: use plain depth output.
-    private val depthFragSimple = """#version 300 es
-precision highp float;
-void main() { }
-"""
-
-    private val fxVert = """#version 300 es
-precision highp float;
-layout(location=0) in vec3 aPos;
-layout(location=1) in vec4 aColor;
-uniform mat4 uViewProj;
-uniform float uPointScale;
-out vec4 vColor;
-void main() {
-    vec4 p = uViewProj * vec4(aPos, 1.0);
-    gl_Position = p;
-    gl_PointSize = clamp(uPointScale / max(p.w, 0.4), 1.0, 48.0);
-    vColor = aColor;
-}
-"""
-
-    private val fxFrag = """#version 300 es
-precision highp float;
-in vec4 vColor;
-uniform int uRound;
-out vec4 fragColor;
-void main() {
-    if (uRound == 1) {
-        vec2 c = gl_PointCoord - vec2(0.5);
-        if (dot(c, c) > 0.25) discard;
-    }
-    fragColor = vColor;
-}
-"""
-    // ------------------------------------------------------------------
     // GL lifecycle
     // ------------------------------------------------------------------
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -514,22 +305,45 @@ void main() {
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
-        pbrProg = buildProgram(pbrVert, pbrFrag)
-        skyProg = buildProgram(skyVert, skyFrag)
-        depthProg = buildProgram(depthVert, depthFragSimple)
-        fxProg = buildProgram(fxVert, fxFrag)
+        pbrProg = buildProgram(Shaders.pbrVert, Shaders.pbrFrag)
+        skyProg = buildProgram(Shaders.skyVert, Shaders.skyFrag)
+        depthProg = buildProgram(Shaders.depthVert, Shaders.depthFrag)
+        fxProg = buildProgram(Shaders.fxVert, Shaders.fxFrag)
+        bloomExtractProg = buildProgram(Shaders.fsVert, Shaders.bloomExtractFrag)
+        bloomDownProg = buildProgram(Shaders.fsVert, Shaders.bloomDownFrag)
+        bloomBlurProg = buildProgram(Shaders.fsVert, Shaders.bloomBlurFrag)
+        compositeProg = buildProgram(Shaders.fsVert, Shaders.compositeFrag)
         cacheUniforms(pbrProg, uPbr, listOf("uModel", "uViewProj", "uLightSpace", "uAlbedoTex", "uNormalTex",
-            "uRoughTex", "uShadowMap", "uTexMode", "uBaseColor", "uMetallic", "uRoughness", "uEmissive",
-            "uCamPos", "uSunDir", "uSunColor", "uAmbient", "uWetness", "uRain", "uFogDensity", "uFogColor",
-            "uLights[0]", "uLightColor[0]", "uNumLights", "uNight", "uHeadlight", "uPlayerPos", "uPlayerFwd",
-            "uAlpha", "uShadowStrength", "uKeel"))
+            "uRoughTex", "uWetMaskTex", "uShadowMap", "uReflectionTex", "uEnvMap", "uTexMode", "uBaseColor",
+            "uMetallic", "uRoughness", "uEmissive", "uCamPos", "uSunDir", "uSunColor", "uAmbient", "uWetness",
+            "uRain", "uFogDensity", "uFogColor", "uLights[0]", "uLightColor[0]", "uNumLights", "uNight",
+            "uHeadlight", "uPlayerPos", "uPlayerFwd", "uAlpha", "uShadowStrength", "uKeel", "uEnvMaxLod",
+            "uEnvTint", "uClearcoat", "uClearcoatRough", "uCarMode", "uCarOrigin", "uCarRight", "uCarFwd",
+            "uCarWheelX", "uCarWheelZ", "uHasReflection", "uReflectionVP", "uRoadSurface", "uTrackHalfWidth",
+            "uClipEnable", "uClipPlane"))
         cacheUniforms(skyProg, uSky, listOf("uInvViewProj", "uCamPos", "uSunDir", "uSunColor", "uSkyTop",
-            "uSkyHorizon", "uFogColor", "uNight", "uRain"))
+            "uSkyHorizon", "uFogColor", "uNight", "uRain", "uClipEnable", "uClipPlane"))
         cacheUniforms(depthProg, uDepth, listOf("uModel", "uLightSpace"))
         cacheUniforms(fxProg, uFx, listOf("uViewProj", "uPointScale", "uRound"))
+        cacheUniforms(bloomExtractProg, uExtract, listOf("uSceneTex", "uTexel", "uThreshold", "uKnee"))
+        cacheUniforms(bloomDownProg, uDown, listOf("uTex", "uTexel"))
+        cacheUniforms(bloomBlurProg, uBlur, listOf("uTex", "uDir"))
+        cacheUniforms(compositeProg, uComposite, listOf("uSceneTex", "uBloomHalfTex", "uBloomQuarterTex",
+            "uBloomStrength", "uQuarterStrength", "uExposure", "uVignette", "uDither"))
 
         val va = IntArray(1); GLES30.glGenVertexArrays(1, va, 0); emptyVao = va[0]
         createShadowTarget()
+        chooseTargetFormat()
+        sceneTarget.fbo = 0; sceneTarget.tex = 0; sceneTarget.depth = 0; sceneTarget.w = 0; sceneTarget.h = 0
+        reflTarget.fbo = 0; reflTarget.tex = 0; reflTarget.depth = 0; reflTarget.w = 0; reflTarget.h = 0
+        bloomA.fbo = 0; bloomA.tex = 0; bloomA.w = 0; bloomA.h = 0
+        bloomB.fbo = 0; bloomB.tex = 0; bloomB.w = 0; bloomB.h = 0
+        quarterA.fbo = 0; quarterA.tex = 0; quarterA.w = 0; quarterA.h = 0
+        quarterB.fbo = 0; quarterB.tex = 0; quarterB.w = 0; quarterB.h = 0
+        targetsReady = false
+        envMapTex = 0
+        envMapCircuit = ""
+        envMapMaxLod = 0f
         textures.clear()
         propsModel = null
         f1Model = loadModel("models/f1_car.glb")
@@ -554,6 +368,7 @@ void main() {
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         viewW = max(1, width)
         viewH = max(1, height)
+        targetsReady = false
         GLES30.glViewport(0, 0, viewW, viewH)
     }
 
@@ -617,6 +432,186 @@ void main() {
         }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Offscreen HDR targets, bloom pyramid and environment cubemap
+    // ------------------------------------------------------------------
+    private fun probeColorFormat(internalFmt: Int, fmt: Int, type: Int): Boolean {
+        val tex = IntArray(1); GLES30.glGenTextures(1, tex, 0)
+        val fbo = IntArray(1); GLES30.glGenFramebuffers(1, fbo, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[0])
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, internalFmt, 4, 4, 0, fmt, type, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[0])
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tex[0], 0)
+        val ok = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        GLES30.glDeleteFramebuffers(1, fbo, 0)
+        GLES30.glDeleteTextures(1, tex, 0)
+        return ok
+    }
+
+    private fun chooseTargetFormat() {
+        targetSupportsHdr = false
+        if (probeColorFormat(GL_RGBA16F_EXT, GLES30.GL_RGBA, GL_HALF_FLOAT_EXT)) {
+            targetInternalFmt = GL_RGBA16F_EXT
+            targetFormat = GLES30.GL_RGBA
+            targetType = GL_HALF_FLOAT_EXT
+            targetSupportsHdr = true
+        } else if (probeColorFormat(GL_RGB10_A2_EXT, GLES30.GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV_EXT)) {
+            targetInternalFmt = GL_RGB10_A2_EXT
+            targetFormat = GLES30.GL_RGBA
+            targetType = GL_UNSIGNED_INT_2_10_10_10_REV_EXT
+        } else {
+            targetInternalFmt = GLES30.GL_RGBA8
+            targetFormat = GLES30.GL_RGBA
+            targetType = GLES30.GL_UNSIGNED_BYTE
+        }
+    }
+
+    private fun deleteTarget(t: FboTarget) {
+        if (t.fbo != 0) { GLES30.glDeleteFramebuffers(1, intArrayOf(t.fbo), 0); t.fbo = 0 }
+        if (t.tex != 0) { GLES30.glDeleteTextures(1, intArrayOf(t.tex), 0); t.tex = 0 }
+        if (t.depth != 0) { GLES30.glDeleteRenderbuffers(1, intArrayOf(t.depth), 0); t.depth = 0 }
+        t.w = 0; t.h = 0
+    }
+
+    private fun ensureColorTarget(t: FboTarget, w: Int, h: Int, withDepth: Boolean) {
+        val ww = max(1, w)
+        val hh = max(1, h)
+        if (t.fbo != 0 && t.tex != 0 && t.w == ww && t.h == hh) return
+        deleteTarget(t)
+        val f = IntArray(1); GLES30.glGenFramebuffers(1, f, 0); t.fbo = f[0]
+        val tx = IntArray(1); GLES30.glGenTextures(1, tx, 0); t.tex = tx[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t.tex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, targetInternalFmt, ww, hh, 0,
+            targetFormat, targetType, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, t.fbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, t.tex, 0)
+        if (withDepth) {
+            val rb = IntArray(1); GLES30.glGenRenderbuffers(1, rb, 0); t.depth = rb[0]
+            GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, t.depth)
+            GLES30.glRenderbufferStorage(GLES30.GL_RENDERBUFFER, GLES30.GL_DEPTH_COMPONENT24, ww, hh)
+            GLES30.glFramebufferRenderbuffer(GLES30.GL_FRAMEBUFFER, GLES30.GL_DEPTH_ATTACHMENT,
+                GLES30.GL_RENDERBUFFER, t.depth)
+            GLES30.glBindRenderbuffer(GLES30.GL_RENDERBUFFER, 0)
+        }
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            android.util.Log.e("RustCoreGP", "Color FBO incomplete: $status (${ww}x$hh fmt=$targetInternalFmt)")
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        t.w = ww; t.h = hh
+    }
+
+    private fun ensureRenderTargets() {
+        if (viewW < 2 || viewH < 2) return
+        if (targetsReady && sceneTarget.w == viewW && sceneTarget.h == viewH) return
+        ensureColorTarget(sceneTarget, viewW, viewH, true)
+        val rw = max(1, (viewW * reflectionScale).toInt())
+        val rh = max(1, (viewH * reflectionScale).toInt())
+        ensureColorTarget(reflTarget, rw, rh, true)
+        val hw = max(1, viewW / 2)
+        val hh = max(1, viewH / 2)
+        ensureColorTarget(bloomA, hw, hh, false)
+        ensureColorTarget(bloomB, hw, hh, false)
+        if (bloomLevels > 1) {
+            val qw = max(1, viewW / 4)
+            val qh = max(1, viewH / 4)
+            ensureColorTarget(quarterA, qw, qh, false)
+            ensureColorTarget(quarterB, qw, qh, false)
+        }
+        targetsReady = true
+    }
+
+    private fun buildFallbackEnvCube() {
+        val ids = IntArray(1); GLES30.glGenTextures(1, ids, 0); envMapTex = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_CUBE_MAP, envMapTex)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        val r = (ambient[0] * 255f).toInt().coerceIn(0, 255)
+        val g = (ambient[1] * 255f).toInt().coerceIn(0, 255)
+        val b = (ambient[2] * 255f).toInt().coerceIn(0, 255)
+        val px = byteArrayOf(r.toByte(), g.toByte(), b.toByte(), 255.toByte())
+        for (face in 0 until 6) {
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GLES30.GL_RGBA8,
+                1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ByteBuffer.wrap(px))
+        }
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_CUBE_MAP, 0)
+        envMapMaxLod = 0f
+    }
+
+    private fun loadEnvironmentMap() {
+        val slug = circuitSlug()
+        if (envMapTex != 0 && envMapCircuit == slug) return
+        if (envMapTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(envMapTex), 0)
+            envMapTex = 0
+        }
+        envMapCircuit = slug
+        val assets = MainActivity.appAssets
+        if (assets == null) {
+            buildFallbackEnvCube()
+            return
+        }
+        try {
+            val data = assets.open("textures/circuits/$slug/env_cube.rcenv").use { it.readBytes() }
+            if (data.size < 16 || data[0].toInt() != 'R'.code || data[1].toInt() != 'C'.code ||
+                data[2].toInt() != 'E'.code || data[3].toInt() != 'N'.code ||
+                data[4].toInt() != 'V'.code || data[5].toInt() != '1'.code) {
+                throw RuntimeException("bad env magic")
+            }
+            val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+            bb.position(8)
+            val faceSize = bb.int
+            val levels = bb.int
+            if (faceSize != ENV_MAP_SIZE || levels < 1) throw RuntimeException("bad env header $faceSize/$levels")
+            val ids = IntArray(1); GLES30.glGenTextures(1, ids, 0); envMapTex = ids[0]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_CUBE_MAP, envMapTex)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_CUBE_MAP, GLES30.GL_TEXTURE_MAX_LEVEL, levels - 1)
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+            for (level in 0 until levels) {
+                val size = max(1, faceSize shr level)
+                val bytes = size * size * 3 * 2
+                for (face in 0 until 6) {
+                    val slice = bb.slice()
+                    slice.order(ByteOrder.LITTLE_ENDIAN)
+                    slice.limit(bytes)
+                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level,
+                        GL_RGB16F_EXT, size, size, 0, GLES30.GL_RGB, GL_HALF_FLOAT_EXT, slice)
+                    bb.position(bb.position() + bytes)
+                }
+            }
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_CUBE_MAP, 0)
+            envMapMaxLod = (levels - 1).toFloat()
+        } catch (e: Throwable) {
+            android.util.Log.e("RustCoreGP", "Environment cubemap load failed: ${e.message}")
+            if (envMapTex != 0) {
+                GLES30.glDeleteTextures(1, intArrayOf(envMapTex), 0)
+                envMapTex = 0
+            }
+            buildFallbackEnvCube()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1080,10 +1075,12 @@ void main() {
     // ------------------------------------------------------------------
     // Drawing
     // ------------------------------------------------------------------
-    private fun setPbrGlobals(prog: Int, viewProjM: FloatArray, camPosArr: FloatArray) {
+    private fun setPbrGlobals(prog: Int, viewProjM: FloatArray, camPosArr: FloatArray,
+                              reflectionPass: Boolean, enableReflectionSample: Boolean) {
         GLES30.glUseProgram(prog)
         GLES30.glUniformMatrix4fv(u(uPbr, "uViewProj"), 1, false, viewProjM, 0)
         GLES30.glUniformMatrix4fv(u(uPbr, "uLightSpace"), 1, false, lightSpace, 0)
+        GLES30.glUniformMatrix4fv(u(uPbr, "uReflectionVP"), 1, false, reflViewProj, 0)
         GLES30.glUniform3f(u(uPbr, "uCamPos"), camPosArr[0], camPosArr[1], camPosArr[2])
         GLES30.glUniform3f(u(uPbr, "uSunDir"), sunDir[0], sunDir[1], sunDir[2])
         GLES30.glUniform3f(u(uPbr, "uSunColor"), sunColor[0], sunColor[1], sunColor[2])
@@ -1104,13 +1101,43 @@ void main() {
             GLES30.glUniform4fv(u(uPbr, "uLights[0]"), numPointLights, pointLights, 0)
             GLES30.glUniform3fv(u(uPbr, "uLightColor[0]"), numPointLights, pointLightColors, 0)
         }
+        // Environment cubemap + planar reflection + per-draw defaults.
+        GLES30.glUniform1f(u(uPbr, "uEnvMaxLod"), max(envMapMaxLod, 0.001f))
+        GLES30.glUniform3f(u(uPbr, "uEnvTint"), envTint[0], envTint[1], envTint[2])
+        GLES30.glUniform1f(u(uPbr, "uClearcoat"), 0f)
+        GLES30.glUniform1f(u(uPbr, "uClearcoatRough"), 0.045f)
+        GLES30.glUniform1f(u(uPbr, "uCarMode"), 0f)
+        GLES30.glUniform3f(u(uPbr, "uCarOrigin"), 0f, 0f, 0f)
+        GLES30.glUniform3f(u(uPbr, "uCarRight"), 1f, 0f, 0f)
+        GLES30.glUniform3f(u(uPbr, "uCarFwd"), 0f, 0f, 1f)
+        GLES30.glUniform1f(u(uPbr, "uCarWheelX"), 0.86f)
+        GLES30.glUniform1f(u(uPbr, "uCarWheelZ"), 1.62f)
+        GLES30.glUniform1f(u(uPbr, "uHasReflection"), if (enableReflectionSample) 1f else 0f)
+        GLES30.glUniform1i(u(uPbr, "uRoadSurface"), 0)
+        GLES30.glUniform1f(u(uPbr, "uTrackHalfWidth"), controller.track.halfWidth)
+        if (reflectionPass) {
+            // Keep only geometry above the local road mirror plane.
+            GLES30.glUniform1f(u(uPbr, "uClipEnable"), 1f)
+            GLES30.glUniform4f(u(uPbr, "uClipPlane"), 0f, 1f, 0f, -roadPlaneY)
+        } else {
+            GLES30.glUniform1f(u(uPbr, "uClipEnable"), 0f)
+            GLES30.glUniform4f(u(uPbr, "uClipPlane"), 0f, 1f, 0f, 0f)
+        }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0); GLES30.glUniform1i(u(uPbr, "uAlbedoTex"), 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glUniform1i(u(uPbr, "uNormalTex"), 1)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glUniform1i(u(uPbr, "uRoughTex"), 2)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE3); GLES30.glUniform1i(u(uPbr, "uShadowMap"), 3)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE4); GLES30.glUniform1i(u(uPbr, "uWetMaskTex"), 4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE5); GLES30.glUniform1i(u(uPbr, "uReflectionTex"), 5)
+        val reflTex = if (enableReflectionSample && reflTarget.tex != 0) reflTarget.tex else shadowTex
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, reflTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE6); GLES30.glUniform1i(u(uPbr, "uEnvMap"), 6)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_CUBE_MAP, envMapTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
     }
 
     private fun bindShadowUniform(prog: Int, map: HashMap<String, Int>) {
@@ -1120,12 +1147,12 @@ void main() {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
-    private fun drawSky() {
+    private fun drawSky(invVP: FloatArray = invViewProj, cam: FloatArray = camPos) {
         GLES30.glUseProgram(skyProg)
         GLES30.glDepthMask(false)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
-        GLES30.glUniformMatrix4fv(u(uSky, "uInvViewProj"), 1, false, invViewProj, 0)
-        GLES30.glUniform3f(u(uSky, "uCamPos"), camPos[0], camPos[1], camPos[2])
+        GLES30.glUniformMatrix4fv(u(uSky, "uInvViewProj"), 1, false, invVP, 0)
+        GLES30.glUniform3f(u(uSky, "uCamPos"), cam[0], cam[1], cam[2])
         GLES30.glUniform3f(u(uSky, "uSunDir"), sunDir[0], sunDir[1], sunDir[2])
         GLES30.glUniform3f(u(uSky, "uSunColor"), sunColor[0], sunColor[1], sunColor[2])
         GLES30.glUniform3f(u(uSky, "uSkyTop"), skyTop[0], skyTop[1], skyTop[2])
@@ -1133,6 +1160,8 @@ void main() {
         GLES30.glUniform3f(u(uSky, "uFogColor"), fogColor[0], fogColor[1], fogColor[2])
         GLES30.glUniform1f(u(uSky, "uNight"), nightAmount)
         GLES30.glUniform1f(u(uSky, "uRain"), interp(Snap.WEATHER_RAIN).coerceIn(0f, 1f))
+        GLES30.glUniform1f(u(uSky, "uClipEnable"), 0f)
+        GLES30.glUniform4f(u(uSky, "uClipPlane"), 0f, 1f, 0f, 0f)
         GLES30.glBindVertexArray(emptyVao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         GLES30.glBindVertexArray(0)
@@ -1161,7 +1190,12 @@ void main() {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, albedo)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (normal != 0) normal else rough)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rough)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE4); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (wetMask != 0) wetMask else shadowTex)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            val isRoad = layerName == "asphalt" || layerName == "tarmac_night"
+            GLES30.glUniform1f(u(uPbr, "uRoadSurface"), if (isRoad) 1f else 0f)
+            GLES30.glUniform1f(u(uPbr, "uClearcoat"), 0f)
+            GLES30.glUniform1f(u(uPbr, "uCarMode"), 0f)
             GLES30.glUniform1i(u(uPbr, "uTexMode"), if (normal != 0) 1 else 2)
             GLES30.glUniform3f(u(uPbr, "uBaseColor"), 1f, 1f, 1f)
             GLES30.glUniform3f(u(uPbr, "uEmissive"), 0f, 0f, 0f)
@@ -1170,6 +1204,7 @@ void main() {
             GLES30.glUniform1f(u(uPbr, "uMetallic"), if (layerName == "wall") 0.15f else 0.0f)
             GLES30.glUniform1f(u(uPbr, "uRoughness"), when (layerName) {
                 "asphalt" -> 0.90f
+                "tarmac_night" -> 0.64f
                 "kerb" -> 0.72f
                 "wall" -> 0.65f
                 "grass" -> 0.96f
@@ -1222,12 +1257,15 @@ void main() {
             GLES30.glUniformMatrix4fv(u(uPbr, "uModel"), 1, false, tmpM, 0)
             GLES30.glUniform1i(u(uPbr, "uTexMode"), 0)
             GLES30.glUniform1f(u(uPbr, "uAlpha"), 1f)
+            GLES30.glUniform1f(u(uPbr, "uRoadSurface"), 0f)
+            GLES30.glUniform1f(u(uPbr, "uCarMode"), 0f)
             for (prim in prims) {
                 val mat = model.materials.getOrNull(prim.material) ?: continue
                 var br = mat.baseColor[0]; var bg = mat.baseColor[1]; var bb = mat.baseColor[2]
                 var er = mat.emissive[0]; var eg = mat.emissive[1]; var eb = mat.emissive[2]
                 var rough = mat.roughness
                 var metal = mat.metallic
+                var cc = 0f; var ccRough = 0.045f
                 when (mat.name) {
                     "start_light" -> {
                         if (isLightNode && node.lightIndex < startLights && startLights in 1..5) {
@@ -1242,8 +1280,13 @@ void main() {
                         if (nightAmount > 0.4f) { er = 4.2f; eg = 3.8f; eb = 3.1f } else { er = 0.5f; eg = 0.48f; eb = 0.4f }
                     }
                     "tunnel_lamp" -> { er = 2.4f; eg = 1.7f; eb = 0.9f }
-                    "prop_water" -> { rough = 0.08f; metal = 0.45f }
+                    "prop_water" -> { rough = 0.08f; metal = 0.45f; cc = 0.85f; ccRough = 0.03f }
+                    "prop_glass" -> { cc = 1f; ccRough = 0.035f }
+                    "prop_steel" -> { cc = 0.35f; ccRough = 0.09f }
+                    "prop_roof" -> { cc = 0.45f; ccRough = 0.10f }
                 }
+                GLES30.glUniform1f(u(uPbr, "uClearcoat"), cc)
+                GLES30.glUniform1f(u(uPbr, "uClearcoatRough"), ccRough)
                 GLES30.glUniform3f(u(uPbr, "uBaseColor"), br, bg, bb)
                 GLES30.glUniform3f(u(uPbr, "uEmissive"), er, eg, eb)
                 GLES30.glUniform1f(u(uPbr, "uMetallic"), metal)
@@ -1344,6 +1387,15 @@ void main() {
         val spinDeg = Math.toDegrees((wheelSpin[carIdx] % (2f * PI_F * 100f)).toDouble()).toFloat()
         val rad2deg = 180f / PI_F
         val livery = if (!depthOnly) getTexture("textures/teams/livery_${team % 10}.png") else 0
+        if (!depthOnly) {
+            GLES30.glUniform1f(u(uPbr, "uCarMode"), 1f)
+            GLES30.glUniform1f(u(uPbr, "uRoadSurface"), 0f)
+            GLES30.glUniform3f(u(uPbr, "uCarOrigin"), base[12], base[13], base[14])
+            GLES30.glUniform3f(u(uPbr, "uCarRight"), base[0], base[1], base[2])
+            GLES30.glUniform3f(u(uPbr, "uCarFwd"), base[8], base[9], base[10])
+            GLES30.glUniform1f(u(uPbr, "uCarWheelX"), 0.86f)
+            GLES30.glUniform1f(u(uPbr, "uCarWheelZ"), 1.62f)
+        }
 
         for (node in model.nodes) {
             if (node.mesh < 0 || node.mesh >= model.meshes.size) continue
@@ -1423,11 +1475,31 @@ void main() {
                 var metal = mat.metallic
                 var texMode = 0
                 var texId = 0
+                var cc = 0f
+                var ccRough = 0.045f
                 when (mat.name) {
                     "livery" -> {
                         if (livery != 0) { texMode = 2; texId = livery }
                         br = 1f; bg = 1f; bb = 1f
                         metal = 0.38f; rough = 0.24f
+                        cc = 1.0f; ccRough = 0.045f
+                    }
+                    "carbon_fibre" -> { cc = 1.0f; ccRough = 0.045f }
+                    "helmet_shell" -> {
+                        val tc = GameController.TEAM_COLORS[team % 10]
+                        br = ((tc shr 16) and 0xFF) / 255f * 0.6f + 0.3f
+                        bg = ((tc shr 8) and 0xFF) / 255f * 0.6f + 0.3f
+                        bb = (tc and 0xFF) / 255f * 0.6f + 0.3f
+                        cc = 1.0f; ccRough = 0.045f
+                    }
+                    "helmet_visor" -> { cc = 1.0f; ccRough = 0.045f }
+                    "drs_flap" -> { cc = 1.0f; ccRough = 0.045f }
+                    "wheel_rim" -> { cc = 0.60f; ccRough = 0.08f }
+                    "suspension_metal" -> { cc = 0.35f; ccRough = 0.09f }
+                    "rain_light" -> {
+                        val lit = wet > 0.08f || brake > 0.35f || nightAmount > 0.5f || isPlayer && interp(Snap.WEATHER_RAIN) > 0.05f
+                        if (lit) { er = 3.4f; eg = 0.12f; eb = 0.08f } else { er = 0.18f; eg = 0.01f; eb = 0.01f }
+                        cc = 0.50f; ccRough = 0.05f
                     }
                     "tyre_compound" -> {
                         val c = compoundColors[compound.coerceIn(0, 4)]
@@ -1436,16 +1508,6 @@ void main() {
                         bb = 0.045f + c[2] * 0.28f
                         rough = 0.86f; metal = 0.0f
                     }
-                    "rain_light" -> {
-                        val lit = wet > 0.08f || brake > 0.35f || nightAmount > 0.5f || isPlayer && interp(Snap.WEATHER_RAIN) > 0.05f
-                        if (lit) { er = 3.4f; eg = 0.12f; eb = 0.08f } else { er = 0.18f; eg = 0.01f; eb = 0.01f }
-                    }
-                    "helmet_shell" -> {
-                        val tc = GameController.TEAM_COLORS[team % 10]
-                        br = ((tc shr 16) and 0xFF) / 255f * 0.6f + 0.3f
-                        bg = ((tc shr 8) and 0xFF) / 255f * 0.6f + 0.3f
-                        bb = (tc and 0xFF) / 255f * 0.6f + 0.3f
-                    }
                     "tyre" -> { /* safety car tyre */ }
                 }
                 if (mat.name == "livery" && texMode == 2) {
@@ -1453,6 +1515,8 @@ void main() {
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
                 }
                 GLES30.glUniform1i(u(uPbr, "uTexMode"), texMode)
+                GLES30.glUniform1f(u(uPbr, "uClearcoat"), cc)
+                GLES30.glUniform1f(u(uPbr, "uClearcoatRough"), ccRough)
                 GLES30.glUniform3f(u(uPbr, "uBaseColor"), br, bg, bb)
                 GLES30.glUniform3f(u(uPbr, "uEmissive"), er, eg, eb)
                 GLES30.glUniform1f(u(uPbr, "uMetallic"), metal)
@@ -1468,6 +1532,13 @@ void main() {
     private fun drawSafetyModel(model: GlModel, base: FloatArray) {
         val spinDeg = Math.toDegrees((wheelSpin[0] * 0.85f % (2f * PI_F * 100f)).toDouble()).toFloat()
         val pulse = 0.65f + 0.35f * sin(timeSec * 9f)
+        GLES30.glUniform1f(u(uPbr, "uCarMode"), 1f)
+        GLES30.glUniform1f(u(uPbr, "uRoadSurface"), 0f)
+        GLES30.glUniform3f(u(uPbr, "uCarOrigin"), base[12], base[13], base[14])
+        GLES30.glUniform3f(u(uPbr, "uCarRight"), base[0], base[1], base[2])
+        GLES30.glUniform3f(u(uPbr, "uCarFwd"), base[8], base[9], base[10])
+        GLES30.glUniform1f(u(uPbr, "uCarWheelX"), 0.84f)
+        GLES30.glUniform1f(u(uPbr, "uCarWheelZ"), 1.42f)
         for (node in model.nodes) {
             if (node.mesh < 0 || node.mesh >= model.meshes.size) continue
             val prims = model.meshes[node.mesh]
@@ -1486,11 +1557,18 @@ void main() {
             for (prim in prims) {
                 val mat = model.materials.getOrNull(prim.material) ?: continue
                 var er = mat.emissive[0]; var eg = mat.emissive[1]; var eb = mat.emissive[2]
+                var cc = 0f; var ccRough = 0.045f
                 when (mat.name) {
-                    "amber_lightbar" -> { er = 3.0f * pulse; eg = 1.55f * pulse; eb = 0.08f }
-                    "headlight" -> { er = if (nightAmount > 0.4f) 3.2f else 0.6f; eg = if (nightAmount > 0.4f) 3.0f else 0.6f; eb = if (nightAmount > 0.4f) 2.7f else 0.65f }
-                    "taillight" -> { er = 2.6f; eg = 0.10f; eb = 0.08f }
+                    "amber_lightbar" -> { er = 3.0f * pulse; eg = 1.55f * pulse; eb = 0.08f; cc = 0.5f; ccRough = 0.06f }
+                    "headlight" -> { er = if (nightAmount > 0.4f) 3.2f else 0.6f; eg = if (nightAmount > 0.4f) 3.0f else 0.6f; eb = if (nightAmount > 0.4f) 2.7f else 0.65f; cc = 0.5f; ccRough = 0.05f }
+                    "taillight" -> { er = 2.6f; eg = 0.10f; eb = 0.08f; cc = 0.5f; ccRough = 0.05f }
+                    "safety_white", "safety_carbon" -> { cc = 1.0f; ccRough = 0.045f }
+                    "glass" -> { cc = 1.0f; ccRough = 0.035f }
+                    "rim" -> { cc = 0.6f; ccRough = 0.08f }
+                    "metal" -> { cc = 0.35f; ccRough = 0.09f }
                 }
+                GLES30.glUniform1f(u(uPbr, "uClearcoat"), cc)
+                GLES30.glUniform1f(u(uPbr, "uClearcoatRough"), ccRough)
                 GLES30.glUniform3f(u(uPbr, "uBaseColor"), mat.baseColor[0], mat.baseColor[1], mat.baseColor[2])
                 GLES30.glUniform3f(u(uPbr, "uEmissive"), er, eg, eb)
                 GLES30.glUniform1f(u(uPbr, "uMetallic"), mat.metallic)
@@ -1973,6 +2051,134 @@ void main() {
         if (loc >= 0) GLES30.glUniform1f(loc, v)
     }
 
+    // ------------------------------------------------------------------
+    // Planar reflection, planar geometry clip and offscreen pipeline
+    // ------------------------------------------------------------------
+    private fun drawFullscreen(prog: Int) {
+        GLES30.glUseProgram(prog)
+        GLES30.glBindVertexArray(emptyVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun renderReflectionPass() {
+        if (reflTarget.fbo == 0 || reflTarget.tex == 0) return
+        // Mirror matrix across horizontal road plane y = roadPlaneY.
+        Matrix.setIdentityM(mirrorM, 0)
+        mirrorM[5] = -1f
+        mirrorM[13] = 2f * roadPlaneY
+        Matrix.multiplyMM(reflViewProj, 0, viewProj, 0, mirrorM, 0)
+        Matrix.invertM(invReflViewProj, 0, reflViewProj, 0)
+        reflCamPos[0] = camPos[0]
+        reflCamPos[1] = 2f * roadPlaneY - camPos[1]
+        reflCamPos[2] = camPos[2]
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, reflTarget.fbo)
+        GLES30.glViewport(0, 0, reflTarget.w, reflTarget.h)
+        GLES30.glDepthMask(true)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+
+        // Sky dome from the mirrored camera (reflected eye below the road).
+        drawSky(invReflViewProj, reflCamPos)
+
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        setPbrGlobals(pbrProg, reflViewProj, reflCamPos, reflectionPass = true, enableReflectionSample = false)
+        // Asphalt/track is skipped in the mirror pass so it cannot self-occlude.
+        drawProps(false)
+        drawCars(false)
+    }
+
+    private fun runBlurPass(src: FboTarget, dst: FboTarget, dx: Float, dy: Float) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, dst.fbo)
+        GLES30.glViewport(0, 0, dst.w, dst.h)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, src.tex)
+        GLES30.glUseProgram(bloomBlurProg)
+        GLES30.glUniform1i(u(uBlur, "uTex"), 0)
+        GLES30.glUniform2f(u(uBlur, "uDir"), dx, dy)
+        GLES30.glBindVertexArray(emptyVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun renderBloom() {
+        if (bloomA.fbo == 0 || bloomB.fbo == 0) return
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDepthMask(false)
+
+        // Bright-extract into 0.5x pyramid level.
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, bloomA.fbo)
+        GLES30.glViewport(0, 0, bloomA.w, bloomA.h)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sceneTarget.tex)
+        GLES30.glUseProgram(bloomExtractProg)
+        GLES30.glUniform1i(u(uExtract, "uSceneTex"), 0)
+        GLES30.glUniform2f(u(uExtract, "uTexel"), 1f / sceneTarget.w, 1f / sceneTarget.h)
+        GLES30.glUniform1f(u(uExtract, "uThreshold"), if (targetSupportsHdr) 1.0f else 0.72f)
+        GLES30.glUniform1f(u(uExtract, "uKnee"), 0.45f)
+        GLES30.glBindVertexArray(emptyVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        GLES30.glBindVertexArray(0)
+        // Separable Gaussian blur at 0.5x.
+        runBlurPass(bloomA, bloomB, 1f / bloomA.w, 0f)
+        runBlurPass(bloomB, bloomA, 0f, 1f / bloomB.h)
+
+        if (bloomLevels > 1 && quarterA.fbo != 0 && quarterB.fbo != 0) {
+            // Downsample 0.5x -> 0.25x.
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, quarterA.fbo)
+            GLES30.glViewport(0, 0, quarterA.w, quarterA.h)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, bloomA.tex)
+            GLES30.glUseProgram(bloomDownProg)
+            GLES30.glUniform1i(u(uDown, "uTex"), 0)
+            GLES30.glUniform2f(u(uDown, "uTexel"), 1f / bloomA.w, 1f / bloomA.h)
+            GLES30.glBindVertexArray(emptyVao)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            GLES30.glBindVertexArray(0)
+            // Separable Gaussian blur at 0.25x.
+            runBlurPass(quarterA, quarterB, 1f / quarterA.w, 0f)
+            runBlurPass(quarterB, quarterA, 0f, 1f / quarterB.h)
+        }
+    }
+
+    private fun renderComposite() {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewW, viewH)
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glDepthMask(false)
+
+        val halfTex = if (bloomA.tex != 0) bloomA.tex else sceneTarget.tex
+        val quarterValid = bloomLevels > 1 && quarterA.tex != 0
+        val quarterTex = if (quarterValid) quarterA.tex else halfTex
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, sceneTarget.tex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, halfTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, quarterTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUseProgram(compositeProg)
+        GLES30.glUniform1i(u(uComposite, "uSceneTex"), 0)
+        GLES30.glUniform1i(u(uComposite, "uBloomHalfTex"), 1)
+        GLES30.glUniform1i(u(uComposite, "uBloomQuarterTex"), 2)
+        GLES30.glUniform1f(u(uComposite, "uBloomStrength"), if (targetSupportsHdr) 0.55f else 0.30f)
+        GLES30.glUniform1f(u(uComposite, "uQuarterStrength"), if (quarterValid) 0.80f else 0f)
+        GLES30.glUniform1f(u(uComposite, "uExposure"), 1.0f)
+        GLES30.glUniform1f(u(uComposite, "uVignette"), 0.16f)
+        GLES30.glUniform1f(u(uComposite, "uDither"), 1.0f)
+        GLES30.glBindVertexArray(emptyVao)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+        GLES30.glBindVertexArray(0)
+        GLES30.glDepthMask(true)
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+
     override fun onDrawFrame(gl: GL10?) {
         val now = System.nanoTime()
         var dt = if (lastNs == 0L) 1f / 60f else (now - lastNs) / 1_000_000_000f
@@ -1987,34 +2193,43 @@ void main() {
         syncSnapshot(dt)
         setupEnvironment()
         loadCircuitResources()
+        loadEnvironmentMap()
         updateCamera(dt)
         updateEffects(dt)
 
         renderShadowMap()
+        ensureRenderTargets()
+        if (sceneTarget.fbo == 0 || sceneTarget.tex == 0) return
 
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        GLES30.glViewport(0, 0, viewW, viewH)
+        // Horizontal road mirror plane at the player's local road elevation.
+        roadPlaneY = carWorld[0][1] + 0.015f
+
+        // 1) Half-resolution planar reflection pass (BALANCED: 0.35x).
+        renderReflectionPass()
+
+        // 2) Main scene into HDR offscreen target (linear, pre-tonemap).
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, sceneTarget.fbo)
+        GLES30.glViewport(0, 0, sceneTarget.w, sceneTarget.h)
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_BLEND)
-        GLES30.glClearColor(fogColor[0] * 0.25f, fogColor[1] * 0.28f, fogColor[2] * 0.35f, 1f)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
         drawSky()
 
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-        GLES30.glUseProgram(pbrProg)
-        setPbrGlobals(pbrProg, viewProj, camPos)
-        // Fallback textures on units 1/2 so sampler validation never fails.
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE2); GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadowTex)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-
+        setPbrGlobals(pbrProg, viewProj, camPos, reflectionPass = false,
+            enableReflectionSample = reflTarget.tex != 0)
         drawTrack()
         drawProps(false)
         drawCars(false)
         drawEffects()
+
+        // 3) Bloom pyramid (0.5x -> 0.25x) and ACES composite to screen.
+        renderBloom()
+        renderComposite()
 
         GLES30.glBindVertexArray(0)
         GLES30.glUseProgram(0)

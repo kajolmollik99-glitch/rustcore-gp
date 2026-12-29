@@ -429,8 +429,294 @@ def _livery_tile(team):
     # Team initials band.
     return bytes(buf)
 
+# ---------------------------------------------------------------------------
+# HDR environment cubemaps (prefiltered RGB half-float .rcenv)
+# ---------------------------------------------------------------------------
+ENV_SIZE = 256
+ENV_LEVELS = 9
+ENV_MAGIC = b"RCENV1\x00\x00"
+
+ENV_THEMES = {
+    "parkland": {
+        "sun": (0.45, 0.82, 0.35), "sun_col": (1.22, 1.12, 0.96),
+        "top": (0.09, 0.34, 0.76), "horizon": (0.66, 0.81, 0.96),
+        "fog": (0.62, 0.75, 0.88), "ground": (0.20, 0.22, 0.15),
+        "bounce": (0.30, 0.27, 0.18), "strip": (0.92, 0.94, 0.98),
+        "strip_gain": 1.7, "night": 0.0,
+    },
+    "figure8": {
+        "sun": (-0.55, 0.66, 0.45), "sun_col": (1.28, 1.06, 0.80),
+        "top": (0.18, 0.40, 0.76), "horizon": (0.92, 0.83, 0.70),
+        "fog": (0.80, 0.78, 0.72), "ground": (0.24, 0.25, 0.17),
+        "bounce": (0.34, 0.28, 0.19), "strip": (1.0, 0.94, 0.84),
+        "strip_gain": 1.6, "night": 0.0,
+    },
+    "mountain": {
+        "sun": (0.25, 0.88, -0.30), "sun_col": (0.72, 0.78, 0.88),
+        "top": (0.33, 0.39, 0.49), "horizon": (0.68, 0.72, 0.78),
+        "fog": (0.62, 0.66, 0.72), "ground": (0.19, 0.21, 0.19),
+        "bounce": (0.26, 0.27, 0.24), "strip": (0.90, 0.93, 0.98),
+        "strip_gain": 1.4, "night": 0.0,
+    },
+    "harbor": {
+        "sun": (0.60, 0.72, 0.25), "sun_col": (1.18, 1.08, 0.94),
+        "top": (0.12, 0.38, 0.78), "horizon": (0.71, 0.83, 0.93),
+        "fog": (0.66, 0.76, 0.86), "ground": (0.20, 0.22, 0.22),
+        "bounce": (0.28, 0.28, 0.25), "strip": (0.94, 0.96, 1.0),
+        "strip_gain": 1.9, "night": 0.0,
+    },
+    "desert": {
+        "sun": (-0.25, 0.70, 0.40), "sun_col": (0.20, 0.25, 0.42),
+        "top": (0.012, 0.016, 0.045), "horizon": (0.060, 0.070, 0.125),
+        "fog": (0.035, 0.040, 0.075), "ground": (0.026, 0.024, 0.028),
+        "bounce": (0.075, 0.062, 0.045), "strip": (1.0, 0.95, 0.86),
+        "strip_gain": 7.5, "night": 1.0,
+    },
+    "sunset": {
+        "sun": (-0.85, 0.22, 0.35), "sun_col": (1.45, 0.78, 0.42),
+        "top": (0.16, 0.22, 0.54), "horizon": (0.99, 0.56, 0.29),
+        "fog": (0.78, 0.48, 0.36), "ground": (0.21, 0.18, 0.18),
+        "bounce": (0.38, 0.27, 0.18), "strip": (1.0, 0.82, 0.64),
+        "strip_gain": 1.8, "night": 0.0,
+    },
+}
+
+def _env_prepare(circuit):
+    t = ENV_THEMES[circuit]
+    sx, sy, sz = t["sun"]
+    sl = math.sqrt(sx * sx + sy * sy + sz * sz) or 1.0
+    out = dict(t)
+    out["sun"] = (sx / sl, sy / sl, sz / sl)
+    return out
+
+def _env_radiance(t, dx, dy, dz):
+    sl = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+    dx /= sl; dy /= sl; dz /= sl
+    sx, sy, sz = t["sun"]
+    sc = t["sun_col"]
+    top = t["top"]; hor = t["horizon"]; fog = t["fog"]
+    ground = t["ground"]; bounce = t["bounce"]; strip = t["strip"]
+    night = t["night"]
+    if dy >= 0.0:
+        k = dy ** 0.55
+        r = hor[0] + (top[0] - hor[0]) * k
+        g = hor[1] + (top[1] - hor[1]) * k
+        b = hor[2] + (top[2] - hor[2]) * k
+        # Horizon haze band.
+        band = math.exp(-dy * 11.0) * 0.30
+        hr = (fog[0] * 0.45 + hor[0] * 0.55)
+        hg = (fog[1] * 0.45 + hor[1] * 0.55)
+        hb = (fog[2] * 0.45 + hor[2] * 0.55)
+        r += (hr - r) * band; g += (hg - g) * band; b += (hb - b) * band
+        # Sun disc, corona and forward Mie halo.
+        ct = dx * sx + dy * sy + dz * sz
+        if ct > 0.0:
+            ct2 = ct * ct
+            halo = (ct2 * ct2 * ct2 * ct2 * ct2 * ct2) * 0.24
+            inner = (ct ** 48.0) * 1.9
+            disc = 0.0
+            if ct > 0.99953:
+                disc = (ct - 0.99953) / 0.00033
+                if disc > 1.0: disc = 1.0
+            low = max(0.0, min(1.0, 1.0 - sy * 2.4))
+            gain = halo + inner + disc * (18.0 + 16.0 * low) * (1.0 - night * 0.55)
+            r += sc[0] * gain; g += sc[1] * gain; b += sc[2] * gain
+            # Broad warm solar scattering.
+            scat = ct2 * ct2 * 0.055
+            r += sc[0] * scat; g += sc[1] * scat; b += sc[2] * scat
+        # Bright overhead softbox strips (stadium lights / reflections).
+        if dy > 0.55:
+            az = math.atan2(dx, dz)
+            bar = 0.5 + 0.5 * math.cos(az * 10.0)
+            bars = max(0.0, (dy - 0.86) / 0.14) * bar * bar
+            band2 = (dy ** 8.0) * (0.55 + 0.45 * math.cos(dx * 7.0 + dz * 3.0))
+            sg = (bars * 2.4 + band2 * 0.8) * t["strip_gain"]
+            r += strip[0] * sg; g += strip[1] * sg; b += strip[2] * sg
+        # Subtle cloud variation.
+        cl = (math.sin(dx * 9.0 + dz * 5.0) * 0.5 + 0.5) * (math.sin(dz * 14.0 - dx * 4.0) * 0.5 + 0.5)
+        cl *= 0.22 * (1.0 - night) * min(1.0, dy * 3.0)
+        r += cl * 0.12; g += cl * 0.12; b += cl * 0.13
+        # Night stars.
+        if night > 0.5:
+            h = (math.sin(dx * 127.1 + dy * 311.7 + dz * 74.7) * 43758.5453) % 1.0
+            if h > 0.9982 and dy > 0.06:
+                st = 0.55 + 0.45 * math.sin(h * 8000.0)
+                r += 0.55 * st * night; g += 0.62 * st * night; b += 0.78 * st * night
+    else:
+        # Warm ground bounce with a soft transition through the horizon.
+        k = min(1.0, -dy * 2.1)
+        k = k * k * (3.0 - 2.0 * k)
+        r = (hor[0] * 0.55 + bounce[0] * 0.6) * (1.0 - k) + (bounce[0] + ground[0]) * 0.5 * k
+        g = (hor[1] * 0.55 + bounce[1] * 0.6) * (1.0 - k) + (bounce[1] + ground[1]) * 0.5 * k
+        b = (hor[2] * 0.55 + bounce[2] * 0.6) * (1.0 - k) + (bounce[2] + ground[2]) * 0.5 * k
+        # Ground receives a little extra bounced sunlight/strip spill.
+        ct = dx * sx + dz * sz
+        if ct > 0.0:
+            spill = ct ** 4.0 * 0.10
+            r += sc[0] * spill; g += sc[1] * spill; b += sc[2] * spill
+        if night > 0.5:
+            sg = (dy ** 2.0) * 0.16 * t["strip_gain"]
+            r += strip[0] * sg; g += strip[1] * sg; b += strip[2] * sg
+    if r < 0.0: r = 0.0
+    if g < 0.0: g = 0.0
+    if b < 0.0: b = 0.0
+    return r, g, b
+
+def _env_face_dir(face, sc, tc):
+    if face == 0:   return 1.0, -tc, -sc      # +X
+    if face == 1:   return -1.0, -tc, sc      # -X
+    if face == 2:   return sc, 1.0, tc        # +Y
+    if face == 3:   return sc, -1.0, -tc      # -Y
+    if face == 4:   return sc, tc, 1.0        # +Z
+    return -sc, -tc, -1.0                     # -Z
+
+def _env_radical_inv(v):
+    v = (v << 16) | (v >> 16)
+    v = (((v & 0x55555555) << 1) | ((v & 0xAAAAAAAA) >> 1)) & 0xFFFFFFFF
+    v = (((v & 0x33333333) << 2) | ((v & 0xCCCCCCCC) >> 2)) & 0xFFFFFFFF
+    v = (((v & 0x0F0F0F0F) << 4) | ((v & 0xF0F0F0F0) >> 4)) & 0xFFFFFFFF
+    v = (((v & 0x00FF00FF) << 8) | ((v & 0xFF00FF00) >> 8)) & 0xFFFFFFFF
+    return v * 2.3283064365386963e-10
+
+def _env_prefilter_texel(t, nx, ny, nz, rough, samples):
+    # Build tangent basis around N.
+    if abs(ny) < 0.95:
+        ux, uy, uz = 0.0, 1.0, 0.0
+    else:
+        ux, uy, uz = 1.0, 0.0, 0.0
+    tx = uy * nz - uz * ny; ty = uz * nx - ux * nz; tz = ux * ny - uy * nx
+    tl = math.sqrt(tx * tx + ty * ty + tz * tz) or 1.0
+    tx /= tl; ty /= tl; tz /= tl
+    bx = ny * tz - nz * ty; by = nz * tx - nx * tz; bz = nx * ty - ny * tx
+    a = rough * rough
+    a2 = max(a * a, 1e-6)
+    sr = sg = sb = 0.0
+    wsum = 0.0
+    for i in range(samples):
+        u1 = (i + 0.5) / samples
+        u2 = _env_radical_inv(i)
+        phi = u1 * 6.28318530718
+        ct = math.sqrt((1.0 - u2) / (1.0 + (a2 - 1.0) * u2))
+        st = math.sqrt(max(0.0, 1.0 - ct * ct))
+        hx = st * math.cos(phi); hz = st * math.sin(phi)
+        hdx = tx * hx + nx * ct + bx * hz
+        hdy = ty * hx + ny * ct + by * hz
+        hdz = tz * hx + nz * ct + bz * hz
+        ndoth = hdx * nx + hdy * ny + hdz * nz
+        ldx = 2.0 * ndoth * hdx - nx
+        ldy = 2.0 * ndoth * hdy - ny
+        ldz = 2.0 * ndoth * hdz - nz
+        w = max(0.0, ldx * nx + ldy * ny + ldz * nz)
+        if w <= 0.0:
+            continue
+        r, g, b = _env_radiance(t, ldx, ldy, ldz)
+        sr += r * w; sg += g * w; sb += b * w
+        wsum += w
+    if wsum <= 1e-6:
+        return _env_radiance(t, nx, ny, nz)
+    return sr / wsum, sg / wsum, sb / wsum
+
+def _env_build_levels(circuit):
+    t = _env_prepare(circuit)
+    size0 = ENV_SIZE
+    # Base level: analytic radiance per texel, stored as float lists.
+    levels = []
+    base_faces = []
+    nat = None
+    for face in range(6):
+        buf = [0.0] * (size0 * size0 * 3)
+        o = 0
+        for y in range(size0):
+            tc = 2.0 * (y + 0.5) / size0 - 1.0
+            for x in range(size0):
+                sc = 2.0 * (x + 0.5) / size0 - 1.0
+                dx, dy, dz = _env_face_dir(face, sc, tc)
+                r, g, b = _env_radiance(t, dx, dy, dz)
+                buf[o] = r; buf[o + 1] = g; buf[o + 2] = b
+                o += 3
+        base_faces.append(buf)
+    levels.append((size0, base_faces))
+
+    # Level 1 and 2: box-filter prefilter approximation (cheap, preserves HDR).
+    prev_size, prev_faces = size0, base_faces
+    for _ in range(2):
+        nsize = prev_size // 2
+        faces = []
+        for face in range(6):
+            src = prev_faces[face]
+            dst = [0.0] * (nsize * nsize * 3)
+            sw = prev_size * 3
+            o = 0
+            for y in range(nsize):
+                r0 = (y * 2) * sw
+                r1 = r0 + sw
+                for x in range(nsize):
+                    x0 = r0 + x * 6
+                    x1 = r1 + x * 6
+                    for c in range(3):
+                        dst[o] = 0.25 * (src[x0 + c] + src[x0 + 3 + c] +
+                                         src[x1 + c] + src[x1 + 3 + c])
+                        o += 1
+            faces.append(dst)
+        levels.append((nsize, faces))
+        prev_size, prev_faces = nsize, faces
+
+    # Levels 3..8: true hemisphere/GGX prefiltered roughness chain.
+    prefilter_spec = [(32, 0.34, 18), (16, 0.48, 28), (8, 0.62, 40),
+                      (4, 0.76, 56), (2, 0.88, 72), (1, 1.0, 96)]
+    for nsize, rough, samples in prefilter_spec:
+        faces = []
+        for face in range(6):
+            buf = [0.0] * (nsize * nsize * 3)
+            o = 0
+            for y in range(nsize):
+                tc = 2.0 * (y + 0.5) / nsize - 1.0
+                for x in range(nsize):
+                    sc = 2.0 * (x + 0.5) / nsize - 1.0
+                    dx, dy, dz = _env_face_dir(face, sc, tc)
+                    l = math.sqrt(dx * dx + dy * dy + dz * dz) or 1.0
+                    dx /= l; dy /= l; dz /= l
+                    r, g, b = _env_prefilter_texel(t, dx, dy, dz, rough, samples)
+                    buf[o] = r; buf[o + 1] = g; buf[o + 2] = b
+                    o += 3
+            faces.append(buf)
+        levels.append((nsize, faces))
+    return levels
+
+def write_rcenv(full, circuit):
+    levels = _env_build_levels(circuit)
+    pack = struct.Struct("<3e").pack_into
+    out = bytearray(ENV_MAGIC + struct.pack("<II", ENV_SIZE, len(levels)))
+    for nsize, faces in levels:
+        nbytes = nsize * nsize * 6
+        for face in range(6):
+            buf = faces[face]
+            data = bytearray(nbytes)
+            off = 0
+            for i in range(0, len(buf), 3):
+                pack(data, off, buf[i], buf[i + 1], buf[i + 2])
+                off += 6
+            out.extend(data)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "wb") as f:
+        f.write(out)
+    return len(out)
+
+def _task_env(relpath, circuit, out_dir):
+    full = os.path.join(out_dir, relpath)
+    size = write_rcenv(full, circuit)
+    with open(full, "rb") as f:
+        data = f.read()
+    return {
+        "path": relpath, "bytes": size, "sha256": hashlib.sha256(data).hexdigest(),
+        "kind": "env_cube", "face_size": ENV_SIZE, "levels": ENV_LEVELS,
+        "faces": 6, "circuit": circuit,
+    }
+
 def _task_texture(relpath, kind, params, out_dir):
     full = os.path.join(out_dir, relpath)
+    if kind == "env_cube":
+        return _task_env(relpath, params["circuit"], out_dir)
     if kind == "livery":
         buf = _livery_tile(params["team"])
         rows = upscale_rows(buf, LIVERY_TILE, LIVERY_TILE, TEX_SIZE // LIVERY_TILE)
@@ -1434,6 +1720,8 @@ def build_plan():
         for idx, kind in enumerate(kinds):
             rel = "textures/circuits/%s/%s.png" % (circuit, kind)
             tasks.append(("texture", rel, {"kind": kind, "params": {"cid": cid, "circuit": circuit, "idx": idx}}))
+        rel = "textures/circuits/%s/env_cube.rcenv" % circuit
+        tasks.append(("texture", rel, {"kind": "env_cube", "params": {"circuit": circuit}}))
     for bank in range(4):
         for mode in ENGINE_MODES:
             rel = "audio/banks/engine_%d_%s.wav" % (bank, mode)
@@ -1486,6 +1774,20 @@ def verify_frontmatter(data):
         if (ch, sw, sr) != (1, 2, SAMPLE_RATE) or nf <= 0:
             raise ValueError("WAV must be mono 16-bit 48kHz, got ch=%s sw=%s sr=%s frames=%s" % (ch, sw, sr, nf))
         return {"format": "wav", "sample_rate": sr, "bits": sw * 8, "frames": nf}
+    if data[:6] == b"RCENV1":
+        if len(data) < 16:
+            raise ValueError("rcenv header truncated")
+        face_size, levels = struct.unpack("<II", data[8:16])
+        if face_size != ENV_SIZE or levels != ENV_LEVELS:
+            raise ValueError("rcenv must be %dx%d with %d mip levels, got %sx%s lv=%s" % (
+                ENV_SIZE, ENV_SIZE, ENV_LEVELS, face_size, face_size, levels))
+        total = 16
+        for lv in range(levels):
+            n = max(1, face_size >> lv)
+            total += 6 * n * n * 3 * 2
+        if total != len(data):
+            raise ValueError("rcenv payload size %d != expected %d" % (len(data), total))
+        return {"format": "rcenv", "face_size": face_size, "levels": levels, "faces": 6}
     raise ValueError("unrecognised asset format")
 
 class _BytesWave:
@@ -1538,6 +1840,10 @@ def verify_assets(out_dir):
         if rel.endswith(".png"):
             if e.get("w") != TEX_SIZE or e.get("h") != TEX_SIZE:
                 errors.append("texture metadata size wrong %s" % rel)
+        if rel.endswith(".rcenv"):
+            if (meta.get("format") != "rcenv" or e.get("face_size") != ENV_SIZE or
+                    e.get("levels") != ENV_LEVELS or e.get("faces") != 6):
+                errors.append("environment cubemap metadata wrong %s" % rel)
         if rel.endswith(".wav"):
             if e.get("audio", {}).get("sample_rate") != SAMPLE_RATE:
                 errors.append("audio metadata wrong %s" % rel)
@@ -1578,7 +1884,7 @@ def verify_assets(out_dir):
             print("  - " + err)
         return False
     counts = manifest.get("counts", {})
-    print("VERIFY OK: %d assets (%d models, %d textures, %d audio files), all 2048x2048 PNGs and 48kHz/16-bit WAVs valid" % (
+    print("VERIFY OK: %d assets (%d models, %d textures, %d audio files), all 2048x2048 PNGs, 256x256 HDR env cubemaps and 48kHz/16-bit WAVs valid" % (
         len(entries), counts.get("model", 0), counts.get("texture", 0), counts.get("audio", 0)))
     return True
 

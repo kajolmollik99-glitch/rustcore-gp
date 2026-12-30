@@ -99,8 +99,9 @@ jobs:
           unzip -q -o "$TEMPLATE_DIR/android_source.zip" -d godot-app/android/build/
         fi
         echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
-        # Version info required by Godot export
-        echo "${GODOT_VERSION}" > godot-app/android/build/version.txt
+        # Version info required by Godot export (.build_version at res://android/)
+        echo "4.3-stable" > godot-app/android/.build_version
+        touch godot-app/android/build/.gdignore
 
     - name: Bundle librust_core.so into Android plugin directory
       run: |

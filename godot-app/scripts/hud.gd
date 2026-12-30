@@ -1,22 +1,22 @@
 class_name HudOverlay
 extends Control
 
-var speed_label: Label = nullptr
-var gear_label: Label = nullptr
-var rpm_bar: ProgressBar = nullptr
-var ers_label: Label = nullptr
-var delta_label: Label = nullptr
-var lap_label: Label = nullptr
-var pos_label: Label = nullptr
-var start_lights_node: Node2D = nullptr
+var speed_label: Label = null
+var gear_label: Label = null
+var rpm_bar: ProgressBar = null
+var ers_label: Label = null
+var delta_label: Label = null
+var lap_label: Label = null
+var pos_label: Label = null
+var start_lights_node: Node2D = null
 
-var btn_throttle: TouchScreenButton = nullptr
-var btn_brake: TouchScreenButton = nullptr
-var btn_steer_left: TouchScreenButton = nullptr
-var btn_steer_right: TouchScreenButton = nullptr
-var btn_drs: Button = nullptr
-var btn_ers: Button = nullptr
-var btn_camera: Button = nullptr
+var btn_throttle: TouchScreenButton = null
+var btn_brake: TouchScreenButton = null
+var btn_steer_left: TouchScreenButton = null
+var btn_steer_right: TouchScreenButton = null
+var btn_drs: Button = null
+var btn_ers: Button = null
+var btn_camera: Button = null
 
 signal throttle_changed(val: float)
 signal brake_changed(val: float)

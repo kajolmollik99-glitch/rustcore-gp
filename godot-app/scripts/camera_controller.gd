@@ -9,7 +9,7 @@ var current_pos: Vector3 = Vector3.ZERO
 var current_rot: Vector3 = Vector3.ZERO
 
 func _ready() -> void:
-    current_srgb = false
+    pass
 
 func setup(car: Node3D) -> void:
     target_node = car

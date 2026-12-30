@@ -78,57 +78,58 @@ jobs:
 
         mkdir -p ~/.local/share/godot/export_templates/${GODOT_VERSION}
         unzip Godot_v${GODOT_VERSION}_export_templates.tpz
-        # Godot export templates zip extracts templates/ into templates/ folder or similar
         if [ -d "templates" ]; then
           mv templates/* ~/.local/share/godot/export_templates/${GODOT_VERSION}/
         else
-          # if unpacked directly or under another structure
           mv *templates* ~/.local/share/godot/export_templates/${GODOT_VERSION}/ || true
         fi
 
-    - name: Install Godot Android Build Template & Compile Plugin AAR
+    - name: Compile Plugin AAR & Build APK via Gradle
       run: |
-        godot --headless --path godot-app --install-android-build-template
-
         ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-        echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
+        echo "sdk.dir=$ANDROID_ROOT" > local.properties
         yes | ${ANDROID_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
+        # Install Godot Android build template
+        godot --headless --path godot-app --install-android-build-template
+
+        # Set local.properties in android build
+        echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
+
+        # Compile plugin AAR
         mkdir -p godot-plugin/libs
         if [ -f "godot-app/android/build/libs/godot-lib.aar" ]; then
           cp godot-app/android/build/libs/godot-lib.aar godot-plugin/libs/
         else
-          # Find godot-lib.aar anywhere in android build folder
           find godot-app/android/build -name "godot-lib.aar" -exec cp {} godot-plugin/libs/ \;
         fi
 
-        # Copy gradlew & gradle wrapper from android-app
         cp android-app/gradlew godot-plugin/
         cp -r android-app/gradle godot-plugin/
 
-        # Copy librust_core.so into plugin jniLibs
         mkdir -p godot-plugin/src/main/jniLibs/arm64-v8a
         cp rust-core/target/aarch64-linux-android/release/librust_core.so godot-plugin/src/main/jniLibs/arm64-v8a/
 
-        # Build plugin AAR
         cd godot-plugin
         chmod +x gradlew
         echo "sdk.dir=$ANDROID_ROOT" > local.properties
         ./gradlew assembleDebug --no-daemon --stacktrace
 
-        # Copy AAR to godot-app addons and android plugins
         cd ..
-        mkdir -p godot-app/addons/rust_core/bin/debug
-        mkdir -p godot-app/android/plugins
+        mkdir -p godot-app/android/build/libs
+        find godot-plugin/build/outputs/aar -name "*.aar" -exec cp {} godot-app/android/build/libs/rust_core.aar \;
 
-        find godot-plugin/build/outputs/aar -name "*.aar" -exec cp {} godot-app/addons/rust_core/bin/debug/RustCorePlugin-debug.aar \;
-        cp godot-app/addons/rust_core/bin/debug/RustCorePlugin-debug.aar godot-app/android/plugins/rust_core.aar
+        # Export game pack (.pck) into android build assets
+        mkdir -p godot-app/android/build/assets
+        godot --headless --path godot-app --export-pack "Android" godot-app/android/build/assets/game.pck
 
-    - name: Export Godot Debug APK
-      run: |
-        ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-        echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
-        godot --headless --path godot-app --export-debug "Android" ../rustcore-gp-godot-debug.apk
+        # Build APK using Gradle directly (no hanging internal Godot gradle calls)
+        cd godot-app/android/build
+        chmod +x gradlew
+        ./gradlew assembleDebug --no-daemon --stacktrace
+
+        cd ../../../..
+        cp godot-app/android/build/app/build/outputs/apk/debug/app-debug.apk rustcore-gp-godot-debug.apk
 
     - name: Report APK and asset breakdown
       run: |

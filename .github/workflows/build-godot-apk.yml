@@ -87,10 +87,11 @@ jobs:
 
     - name: Install Godot Android Build Template
       run: |
+        godot --headless --path godot-app --install-android-build-template
+
         ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
         echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
         yes | ${ANDROID_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses || true
-        godot --headless --path godot-app --install-android-build-template
 
     - name: Bundle librust_core.so into Android plugin directory
       run: |

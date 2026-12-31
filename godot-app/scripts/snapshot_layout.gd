@@ -1,13 +1,35 @@
 class_name SnapshotLayout
 extends RefCounted
 
+# Exact mirror of rust-core/src/game.rs snapshot layout.
+# Snapshot is a flat 618-float array:
+#   [0..127]    header
+#   [128..607]  20 cars x 24 floats
+#   [608..617]  10 extra floats
 const NUM_TEAMS: int = 10
 const NUM_CARS: int = 20
 const CAR_STRIDE: int = 24
 const SNAPSHOT_HEADER: int = 128
 const EXTRA_LEN: int = 10
-const SNAPSHOT_LEN: int = 618 # SNAPSHOT_HEADER + NUM_CARS * CAR_STRIDE + EXTRA_LEN
 const EXTRA_BASE: int = 608 # SNAPSHOT_HEADER + NUM_CARS * CAR_STRIDE
+const SNAPSHOT_LEN: int = 618 # EXTRA_BASE + EXTRA_LEN
+
+# Session modes (legacy start_session / start_weekend)
+const MODE_TIME_TRIAL: int = 0
+const MODE_PRACTICE: int = 1
+const MODE_QUALIFYING: int = 2
+const MODE_GRAND_PRIX: int = 3
+
+# Race phase values from rust-core
+const PHASE_TIME_TRIAL: int = 0
+const PHASE_GRID: int = 1
+const PHASE_RACING: int = 2
+const PHASE_FINISHED: int = 3
+
+const DISTANCE_5_LAPS: int = 0
+const DISTANCE_25: int = 1
+const DISTANCE_50: int = 2
+const DISTANCE_100: int = 3
 
 # Header indices
 const SNAP_PLAYER_X: int = 0
@@ -112,7 +134,7 @@ const SNAP_PIT_REQUESTED: int = 98
 const SNAP_SESSION_TIME: int = 99
 const SNAP_PLAYER_FINISH_TIME: int = 100
 
-# Car stride indices
+# Car stride indices (relative to SnapshotLayout.SNAPSHOT_HEADER + car * CAR_STRIDE)
 const CAR_ACTIVE: int = 0
 const CAR_X: int = 1
 const CAR_Y: int = 2
@@ -137,3 +159,15 @@ const CAR_RETIRED: int = 20
 const CAR_ELEVATION: int = 21
 const CAR_IS_PLAYER: int = 22
 const CAR_FINISH_TIME: int = 23
+
+# Extra block indices (relative to EXTRA_BASE)
+const EXTRA_SC_X: int = 0
+const EXTRA_SC_Y: int = 1
+const EXTRA_SC_HEADING: int = 2
+const EXTRA_SC_SPEED: int = 3
+const EXTRA_SC_ACTIVE: int = 4
+const EXTRA_GHOST_X: int = 5
+const EXTRA_GHOST_Y: int = 6
+const EXTRA_GHOST_HEADING: int = 7
+const EXTRA_GHOST_ACTIVE: int = 8
+const EXTRA_GHOST_VALID: int = 9

@@ -13,8 +13,8 @@ class RustCoreExportPlugin extends EditorExportPlugin:
     func _get_plugin_name() -> String:
         return "RustCorePlugin"
 
+    # Return the plugin AAR that Godot's Android gradle build will merge into the APK.
+    # The AAR (built by godot-plugin/ and copied to android/plugins/rust_core.aar)
+    # bundles librust_core.so in jni/arm64-v8a/.
     func _get_android_libraries(platform: EditorExportPlatform, debug: bool) -> PackedStringArray:
-        if debug:
-            return PackedStringArray(["res://addons/rust_core/bin/debug/RustCorePlugin-debug.aar"])
-        else:
-            return PackedStringArray(["res://addons/rust_core/bin/release/RustCorePlugin-release.aar"])
+        return PackedStringArray(["res://android/plugins/rust_core.aar"])

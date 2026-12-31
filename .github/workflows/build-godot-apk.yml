@@ -38,36 +38,45 @@ jobs:
         path: |
           ~/.gradle/caches
           ~/.gradle/wrapper
-        key: ${{ runner.os }}-gradle-${{ hashFiles('android-app/**/*.gradle*', 'android-app/gradle/wrapper/gradle-wrapper.properties') }}
+        key: ${{ runner.os }}-gradle-${{ hashFiles('godot-plugin/**/*.gradle*', 'godot-plugin/gradle/wrapper/gradle-wrapper.properties', 'godot-app/android/build/gradle/wrapper/gradle-wrapper.properties') }}
         restore-keys: ${{ runner.os }}-gradle-
 
-    - name: Test and build Rust core with dynamic NDK detection
+    - name: Install Android SDK commandline tools & platform
+      env:
+        ANDROID_SDK_ROOT: /opt/android-sdk
+      run: |
+        mkdir -p /opt/android-sdk/cmdline-tools
+        wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdline-tools.zip
+        unzip -q -o /tmp/cmdline-tools.zip -d /opt/android-sdk/cmdline-tools
+        mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest
+        export ANDROID_SDK_ROOT=/opt/android-sdk
+        export PATH=$PATH:$ANDROID_SDK_ROOT/cmdline-tools/latest/bin
+        yes | sdkmanager --licenses >/dev/null 2>&1 || true
+        sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;23.2.8568313" >/dev/null 2>&1 || true
+        echo "ANDROID_SDK_ROOT=/opt/android-sdk" >> $GITHUB_ENV
+        echo "ANDROID_HOME=/opt/android-sdk" >> $GITHUB_ENV
+
+    - name: Test and build Rust core (aarch64-linux-android)
       run: |
         ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-        NDK_DIR=$(ls -d $ANDROID_ROOT/ndk/* | sort -V | tail -n 1)
+        NDK_DIR=$(ls -d $ANDROID_ROOT/ndk/* 2>/dev/null | sort -V | tail -n 1)
+        if [ -z "$NDK_DIR" ]; then
+          echo "NDK not found under ANDROID_ROOT; trying system NDK..."
+          NDK_DIR=$(ls -d /opt/android-sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)
+        fi
         HOST_TAG="linux-x86_64"
-        CLANG_BIN=$(ls $NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android*-clang | head -n 1)
-
+        CLANG_BIN=$(ls $NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android*-clang 2>/dev/null | head -n 1)
         echo "Using NDK dir: $NDK_DIR"
         echo "Using Clang: $CLANG_BIN"
 
         mkdir -p .cargo
-        cat << EOF > .cargo/config.toml
-        [target.aarch64-linux-android]
-        linker = "$CLANG_BIN"
-        EOF
+        printf '[target.aarch64-linux-android]\nlinker = "%s"\n' "$CLANG_BIN" > .cargo/config.toml
 
         cd rust-core
         cargo test
         cargo build --release --target aarch64-linux-android
 
-    - name: Generate deterministic 3D/audio assets for Godot
-      run: |
-        python3 --version
-        python3 tools/gen_assets.py --out godot-app --jobs 4
-        python3 tools/gen_assets.py --verify --out godot-app
-
-    - name: Download and setup Godot 4.3 stable & Export Templates
+    - name: Download Godot 4.3 stable & Export Templates
       run: |
         GODOT_VERSION="4.3-stable"
         wget -q https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip
@@ -78,75 +87,84 @@ jobs:
         chmod +x /usr/local/bin/godot
 
         mkdir -p ~/.local/share/godot/export_templates/${GODOT_VERSION}
-        unzip -q Godot_v${GODOT_VERSION}_export_templates.tpz
-        if [ -d "templates" ]; then
-          mv templates/* ~/.local/share/godot/export_templates/${GODOT_VERSION}/
-        else
-          mv *templates* ~/.local/share/godot/export_templates/${GODOT_VERSION}/ || true
-        fi
+        unzip -q Godot_v${GODOT_VERSION}_export_templates.tpz -d ~/.local/share/godot/export_templates/${GODOT_VERSION}/
 
-    - name: Setup Android build template manually
+    - name: Setup Android build template from Godot export templates
       run: |
-        ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-        echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties 2>/dev/null || true
-        yes | ${ANDROID_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses || true
-
-        # Manually install android build template from export templates
         GODOT_VERSION="4.3-stable"
         TEMPLATE_DIR=~/.local/share/godot/export_templates/${GODOT_VERSION}
         mkdir -p godot-app/android/build
         if [ -f "$TEMPLATE_DIR/android_source.zip" ]; then
           unzip -q -o "$TEMPLATE_DIR/android_source.zip" -d godot-app/android/build/
         fi
-        echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
-        # Version info required by Godot export (.build_version at res://android/)
         echo "4.3.stable" > godot-app/android/.build_version
         touch godot-app/android/build/.gdignore
+        # Make gradlew executable
+        chmod +x godot-app/android/build/gradlew 2>/dev/null || true
 
-    - name: Bundle librust_core.so into Android plugin directory
+    - name: Build godot-plugin AAR with librust_core.so embedded
       run: |
-        ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-        echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
+        export ANDROID_SDK_ROOT=/opt/android-sdk
+        export PATH=$PATH:$ANDROID_SDK_ROOT/cmdline-tools/latest/bin
 
-        mkdir -p godot-app/android/plugins/jniLibs/arm64-v8a
-        cp rust-core/target/aarch64-linux-android/release/librust_core.so godot-app/android/plugins/jniLibs/arm64-v8a/
+        # Embed librust_core.so into the plugin AAR's jniLibs/arm64-v8a/
+        mkdir -p godot-plugin/src/main/jniLibs/arm64-v8a
+        cp rust-core/target/aarch64-linux-android/release/librust_core.so godot-plugin/src/main/jniLibs/arm64-v8a/librust_core.so
+
+        # Provide a Gradle wrapper for the plugin module (copied from the Godot Android template).
+        cp godot-app/android/build/gradlew godot-plugin/gradlew
+        cp -r godot-app/android/build/gradle godot-plugin/gradle
+        cp godot-app/android/build/gradlew.bat godot-plugin/gradlew.bat 2>/dev/null || true
+        chmod +x godot-plugin/gradlew
+
+        # Point Gradle at the Android SDK.
+        echo "sdk.dir=/opt/android-sdk" > godot-plugin/local.properties
+
+        cd godot-plugin
+        ./gradlew assembleDebug --no-daemon --stacktrace
+
+        # Copy the produced plugin AAR into the Godot project plugins directory.
+        mkdir -p ../godot-app/android/plugins
+        cp build/outputs/aar/*.aar ../godot-app/android/plugins/rust_core.aar
+        ls -lh ../godot-app/android/plugins/rust_core.aar
 
     - name: Export Godot Debug APK
+      env:
+        ANDROID_SDK_ROOT: /opt/android-sdk
       run: |
-        ANDROID_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-        echo "sdk.dir=$ANDROID_ROOT" > godot-app/android/build/local.properties
-        timeout 300 godot --headless --path godot-app --export-debug "Android" ../rustcore-gp-godot-debug.apk
+        echo "sdk.dir=/opt/android-sdk" > godot-app/android/build/local.properties
+        timeout 300 godot --headless --path godot-app --export-debug "Android" rustcore-gp-godot-debug.apk
 
-    - name: Report APK and asset breakdown
+    - name: Report APK and verify plugin packaging
       run: |
         APK="rustcore-gp-godot-debug.apk"
         ls -lh "$APK"
-        python3 - <<'PY'
-        import subprocess, collections
-        apk = "rustcore-gp-godot-debug.apk"
-        try:
-            out = subprocess.check_output(["unzip", "-l", apk], text=True)
-            buckets = collections.OrderedDict()
-            total = 0
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) >= 4 and parts[0].isdigit():
-                    size = int(parts[0]); name = parts[-1]
-                    total += size
-                    if name.startswith("assets/models/"): key = "assets/models"
-                    elif name.startswith("assets/textures/"): key = "assets/textures"
-                    elif name.startswith("assets/audio/"): key = "assets/audio"
-                    elif name.startswith("assets/"): key = "assets (other)"
-                    elif name.startswith("lib/"): key = "lib"
-                    elif name.endswith(".dex"): key = "dex"
-                    else: key = "other"
-                    b = buckets.setdefault(key, [0, 0]); b[0] += 1; b[1] += size
-            print("APK uncompressed payload: %.2f MB" % (total / 1048576.0))
-            for k, (n, sz) in buckets.items():
-                print("  %-28s %4d files  %8.2f MB" % (k, n, sz / 1048576.0))
-        except Exception as e:
-            print("Error parsing APK zip listing:", e)
-        PY
+        echo "=== APK contents (relevant entries) ==="
+        unzip -l "$APK" | grep -E 'lib/arm64-v8a/librust_core.so|lib/arm64-v8a/libgodot_android.so|classes.dex|project.binary' || true
+        echo "=== APK bucket breakdown ==="
+        unzip -l "$APK" | awk '
+          $1 ~ /^[0-9]+$/ {
+            size=$1; name=$NF; total+=size
+            if (name ~ /^assets\/models\//) k="assets/models"
+            else if (name ~ /^assets\/textures\//) k="assets/textures"
+            else if (name ~ /^assets\/audio\//) k="assets/audio"
+            else if (name ~ /^assets\//) k="assets (other)"
+            else if (name ~ /^lib\//) k="lib"
+            else if (name ~ /\.dex$/) k="dex"
+            else k="other"
+            c[k]++; s[k]+=size
+          }
+          END {
+            printf "APK uncompressed payload: %.2f MB\n", total/1048576
+            for (k in c) printf "  %-28s %4d files  %8.2f MB\n", k, c[k], s[k]/1048576
+          }
+        '
+        if unzip -l "$APK" | grep -q 'lib/arm64-v8a/librust_core.so'; then
+          echo "librust_core.so packaged: YES"
+        else
+          echo "librust_core.so packaged: NO"
+          exit 1
+        fi
 
     - name: Upload Godot APK artifact
       uses: actions/upload-artifact@v4
